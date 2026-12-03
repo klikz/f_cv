@@ -31,6 +31,17 @@ def _counting_issues(c: CountingConfig | None, cam: Camera) -> list[str]:
 
 
 def _equipment_issues(e: EquipmentConfig | None, cam: Camera) -> list[str]:
+    if e is not None and e.method == "keypoint":
+        out = []
+        if not e.kp_point:
+            out.append("Kuzatiladigan nuqta tanlanmagan")
+        if not e.home_reference:
+            out.append("Tayanch kadr olinmagan — nuqta kuzatuvi boshlanmaydi (qayta oling)")
+        if e.kp_point and e.stream != cam.analysis_stream:
+            out.append("Nuqta boshqa oqimga tanlangan — qayta tanlang")
+        if not e.kp_waypoints:
+            out.append("Harakat etaloni olinmagan (sikllar sanalmaydi)")
+        return out
     if e is None or not e.roi_polygon:
         return ["ROI hududi chizilmagan"]
     out = []
@@ -65,7 +76,7 @@ async def get_tasks(camera_id: int, session: SessionDep) -> TasksOut:
             ),
             "equipment": TaskState(
                 enabled=bool(rows.get("equipment") and rows["equipment"].enabled),
-                configured=not any("chizilmagan" in i or "qayta" in i for i in ei),
+                configured=not any(w in i for i in ei for w in ("chizilmagan", "qayta", "tanlanmagan")),
                 issues=ei,
             ),
         },
@@ -119,6 +130,7 @@ async def set_analysis_stream(camera_id: int, data: AnalysisStreamIn, session: S
                     None,
                     data.stream,
                 )
+                e.kp_point, e.kp_waypoints = None, None
         await session.commit()
         await bus.task_changed(redis, camera_id, None)
         await bus.camera_changed(redis, "updated", camera_id)
@@ -172,9 +184,12 @@ async def put_equipment(
         session.add(e)
     vals = data.model_dump(exclude={"home_reference"})
     vals["stream"] = cam.analysis_stream
+    vals["signal_version"] = 2  # saqlangan chegaralar joriy (yorug'likka chidamli) shkalada
     for k, v in vals.items():
-        if k in ("roi_polygon", "control_zone") and v:
+        if k in ("roi_polygon", "control_zone", "kp_waypoints") and v:
             v = [list(p) for p in v]
+        elif k == "kp_point" and v:
+            v = list(v)
         elif k == "exclude_zones":
             v = [[list(p) for p in z] for z in v]
         setattr(e, k, v)

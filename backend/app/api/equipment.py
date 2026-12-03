@@ -1,5 +1,6 @@
-"""Uskuna: jonli signal, tayanch kadr, avto-aniqlash, intervallar/sikllar."""
+"""Uskuna: jonli signal, tayanch kadr, avto-aniqlash, nuqta kuzatuvi etaloni, intervallar/sikllar."""
 
+import json
 import time
 from datetime import UTC, datetime
 
@@ -7,6 +8,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app.api.deps import RedisDep, SessionDep, not_found
@@ -15,10 +17,12 @@ from app.core.files import atomic_write_bytes
 from app.models.cameras import Camera
 from app.models.equipment import CycleEvent, EquipmentInterval
 from app.models.tasks import EquipmentConfig
+from app.schemas.tasks import EquipmentParamsIO
 from app.services import bus
 from app.services.images import abs_path, images_root, task_dir, to_stored
 from app.services.snapshot import grab_live_frame
-from vision.motion.signal import autocorr_period
+from vision.motion.keypoint import extract_waypoints
+from vision.motion.signal import EngineParams, calibrate, replay, suggest_cycle
 
 router = APIRouter(prefix="/cameras/{camera_id}/equipment", tags=["equipment"])
 
@@ -27,11 +31,19 @@ router = APIRouter(prefix="/cameras/{camera_id}/equipment", tags=["equipment"])
 async def signal(
     camera_id: int, redis: RedisDep, seconds: int = Query(300, ge=10, le=10800), max_points: int = 1500
 ) -> dict:
-    """Jonli harakat signali (Redis'dan): t, harakat %, tayanchdan farq %, holat."""
+    """Jonli signal (Redis'dan): t, harakat %, tayanchdan farq %, holat, [x, y] — nuqta kuzatuvida (yo'qolsa null).
+
+    Nuqta kuzatuvida "harakat %" — A dan masofa (etalon bo'lsa yo'l uzunligining %i).
+    """
     since = int((time.time() - seconds) * 1000)
     rows = await redis.xrange(keys.motion_signal(camera_id), min=f"{since}-0", max="+")
     step = max(1, len(rows) // max_points)
-    pts = [[float(f["t"]), float(f["m"]), float(f.get("h", 0)), f.get("s", "u")] for _, f in rows[::step]]
+    pts = []
+    for _, f in rows[::step]:
+        p = [float(f["t"]), float(f["m"]), float(f.get("h", 0)), f.get("s", "u")]
+        if "c" in f:  # nuqta kuzatuvi yozuvi
+            p += [float(f["x"]), float(f["y"])] if "x" in f else [None, None]
+        pts.append(p)
     return {"points": pts}
 
 
@@ -109,40 +121,124 @@ async def home_image(camera_id: int, session: SessionDep, candidate: bool = Fals
     return Response(buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
 
 
-@router.post("/autodetect")
-async def autodetect(camera_id: int, redis: RedisDep, seconds: int = 180) -> dict:
-    """Avto-aniqlash: avtokorrelyatsiya bilan davr, cho'qqilar soni K va chegaralar taklifi."""
-    since = int((time.time() - seconds) * 1000)
-    rows = await redis.xrange(keys.motion_signal(camera_id), min=f"{since}-0", max="+")
-    if len(rows) < 100:
-        raise HTTPException(422, "Signal yetarli emas — uskuna ishlayotgan paytda 1–3 daqiqa kuting")
+async def _signal_arrays(redis, camera_id: int, t0: float, t1: float | None = None):
+    """Redis'dagi signal: (t, harakat %, tayanchdan farq %, holat) massivlari."""
+    rows = await redis.xrange(
+        keys.motion_signal(camera_id), min=f"{int(t0 * 1000)}-0", max=f"{int(t1 * 1000) + 1}" if t1 else "+"
+    )
     t = np.array([float(f["t"]) for _, f in rows])
     m = np.array([float(f["m"]) for _, f in rows])
     hd = np.array([float(f.get("h", 0)) for _, f in rows])
-    fps = max(1.0, (len(t) - 1) / max(1e-6, t[-1] - t[0]))
-    active = m > np.percentile(m, 20) + 0.5
-    period = autocorr_period(m, fps)
-    if period is None:
-        raise HTTPException(422, "Takrorlanuvchi harakat topilmadi")
-    # bir davrdagi cho'qqilar soni
-    from scipy.signal import find_peaks
+    st = np.array([f.get("s", "u") for _, f in rows])
+    return t, m, hd, st
 
-    hi = float(np.percentile(m[active], 75)) if active.any() else float(m.max())
-    peaks, _ = find_peaks(m, height=hi * 0.5, distance=max(1, int(fps * min(0.4, period / 3))))
-    run_time = float(active.sum() / fps) if active.any() else seconds
-    k = max(1, round(len(peaks) / max(1.0, run_time / period))) if len(peaks) else 1
+
+async def _track_arrays(redis, camera_id: int, t0: float, t1: float | None = None):
+    """Nuqta kuzatuvi trayektoriyasi: (t, x, y) massivlari (yo'qolgan kadrlarda NaN) va kadr nisbati."""
+    rows = await redis.xrange(
+        keys.motion_signal(camera_id), min=f"{int(t0 * 1000)}-0", max=f"{int(t1 * 1000) + 1}" if t1 else "+"
+    )
+    rows = [f for _, f in rows if "c" in f]
+    t = np.array([float(f["t"]) for f in rows])
+    x = np.array([float(f["x"]) if "x" in f else np.nan for f in rows])
+    y = np.array([float(f["y"]) if "y" in f else np.nan for f in rows])
+    meta = await redis.get(keys.motion_meta(camera_id))
+    aspect = float(json.loads(meta).get("aspect", 16 / 9)) if meta else 16 / 9
+    return t, x, y, aspect
+
+
+@router.post("/autodetect")
+async def autodetect(
+    camera_id: int, redis: RedisDep, seconds: int = 180, start: float | None = None, end: float | None = None
+) -> dict:
+    """Avto-aniqlash: avtokorrelyatsiya bilan davr, cho'qqilar soni K va chegaralar taklifi.
+
+    Oraliq berilmasa — oxirgi `seconds`; imkon bo'lsa faqat "ishlayapti" holatidagi nuqtalar olinadi.
+    """
+    t0 = start if start is not None else time.time() - seconds
+    t, m, hd, st = await _signal_arrays(redis, camera_id, t0, end)
+    if len(t) < 100:
+        raise HTTPException(422, "Signal yetarli emas — uskuna ishlayotgan paytda 1–3 daqiqa kuting")
     idle = float(np.percentile(m, 10))
-    suggestion = {
-        "period_sec": round(period, 2),
-        "returns_per_cycle": int(min(k, 10)),
-        "motion_threshold": round(max(0.3, idle + (hi - idle) * 0.25), 1),
-        "peak_min_height": round(max(0.5, hi * 0.5), 1),
-        "peak_min_distance_sec": round(max(0.1, period / max(1, k) * 0.5), 2),
-        "home_exit_threshold": round(float(np.percentile(hd, 80)) * 0.6, 1) if hd.any() else None,
-        "home_return_threshold": round(float(np.percentile(hd, 20)) * 1.5 + 0.5, 1) if hd.any() else None,
-        "reference_cycle_sec": round(period, 2),
-    }
-    return suggestion
+    running = st == "r"
+    if start is None and running.sum() >= 100:
+        t, m, hd = t[running], m[running], hd[running]
+    sg = suggest_cycle(t, m, hd)
+    if sg is None:
+        raise HTTPException(422, "Takrorlanuvchi harakat topilmadi")
+    active = m > np.percentile(m, 20) + 0.5
+    hi = float(np.percentile(m[active], 75)) if active.any() else float(m.max())
+    sg["motion_threshold"] = round(max(0.3, idle + (hi - idle) * 0.25), 1)
+    return sg
+
+
+class CalibrateIn(BaseModel):
+    run: tuple[float, float]
+    stop: tuple[float, float] | None = None
+
+
+@router.post("/calibrate")
+async def calibrate_ranges(camera_id: int, data: CalibrateIn, redis: RedisDep) -> dict:
+    """Grafikda belgilangan "ishlayapti" / "to'xtagan" oraliqlaridan chegara, pauza bardoshi va sikl taklifi."""
+    ranges = [data.run] + ([data.stop] if data.stop else [])
+    for a, b in ranges:
+        if b <= a:
+            raise HTTPException(422, "Oraliq noto'g'ri")
+    t, m, hd, _ = await _signal_arrays(redis, camera_id, min(a for a, _ in ranges) - 1, max(b for _, b in ranges) + 1)
+    if len(t) == 0:
+        raise HTTPException(422, "Belgilangan oraliqda signal yo'q (Redis'da oxirgi ~3 soat saqlanadi)")
+    run = (t >= data.run[0]) & (t <= data.run[1])
+    stop = ((t >= data.stop[0]) & (t <= data.stop[1])) if data.stop else None
+    if stop is not None and (run & stop).any():
+        raise HTTPException(422, "'Ishlayapti' va 'to'xtagan' oraliqlari ustma-ust tushmasligi kerak")
+    try:
+        return calibrate(t, m, hd, run, stop)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
+class TeachIn(BaseModel):
+    start: float
+    end: float
+
+
+@router.post("/keypoint/teach")
+async def keypoint_teach(camera_id: int, data: TeachIn, redis: RedisDep) -> dict:
+    """Nuqta kuzatuvi: grafikda belgilangan bitta to'liq sikl trayektoriyasidan etalon pozitsiyalar va bardosh."""
+    if data.end - data.start < 0.5:
+        raise HTTPException(422, "Oraliq juda qisqa — bitta to'liq siklni belgilang")
+    if data.end - data.start > 1800:
+        raise HTTPException(422, "Oraliq juda uzun — faqat bitta siklni belgilang")
+    t, x, y, aspect = await _track_arrays(redis, camera_id, data.start - 1, data.end + 1)
+    if len(t) == 0:
+        raise HTTPException(422, "Belgilangan oraliqda nuqta kuzatuvi signali yo'q (Redis'da oxirgi ~3 soat saqlanadi)")
+    try:
+        return extract_waypoints(t, x, y, aspect, data.start, data.end)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
+class PreviewIn(BaseModel):
+    params: EquipmentParamsIO
+    seconds: int = Field(300, ge=30, le=10800)
+
+
+@router.post("/preview")
+async def preview(camera_id: int, data: PreviewIn, session: SessionDep, redis: RedisDep) -> dict:
+    """Saqlanmagan sozlamani oxirgi `seconds` signalida sinash — jonli vazifa bilan bir xil mantiq (replay)."""
+    params = EngineParams.of(data.params)
+    if params.method == "keypoint":
+        t, x, y, aspect = await _track_arrays(redis, camera_id, time.time() - data.seconds)
+        if len(t) == 0:
+            return {"intervals": [], "cycles": [], "summary": None}
+        pts = list(zip(t.tolist(), x.tolist(), y.tolist(), strict=True))
+        return replay(pts, params, True, aspect=aspect)
+    t, m, hd, _ = await _signal_arrays(redis, camera_id, time.time() - data.seconds)
+    cfg = await session.get(EquipmentConfig, camera_id)
+    has_home = bool(cfg and cfg.home_reference)
+    if len(t) == 0:
+        return {"intervals": [], "cycles": [], "summary": None}
+    return replay(list(zip(t.tolist(), m.tolist(), hd.tolist(), strict=True)), params, has_home)
 
 
 @router.get("/intervals")

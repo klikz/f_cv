@@ -55,6 +55,13 @@ class TaskProcessor(Protocol):
     def close(self) -> None: ...
 
 
+def _equipment_ready(cfg: EquipmentConfig) -> bool:
+    """Zona harakati — ROI kerak; nuqta kuzatuvi — nuqta va tayanch kadr kerak (ROI ixtiyoriy)."""
+    if getattr(cfg, "method", "zone") == "keypoint":
+        return bool(cfg.kp_point and cfg.home_reference)
+    return bool(cfg.roi_polygon)
+
+
 def sync_db_url() -> str:
     """camera-logic sinxron (thread) ishlaydi — psycopg drayveri bilan."""
     return get_settings().database_url.replace("postgresql+asyncpg", "postgresql+psycopg")
@@ -135,7 +142,7 @@ class CameraLogic:
             "counting": ccfg
             if ("counting" in self.enabled_tasks and ccfg and ccfg.roi_polygon and ccfg.line)
             else None,
-            "equipment": ecfg if ("equipment" in self.enabled_tasks and ecfg and ecfg.roi_polygon) else None,
+            "equipment": ecfg if ("equipment" in self.enabled_tasks and ecfg and _equipment_ready(ecfg)) else None,
         }
         for tt, cfg in wanted.items():
             cur = self.tasks.get(tt)

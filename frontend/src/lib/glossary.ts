@@ -33,7 +33,11 @@ export const glossary = {
   },
   controlZone: {
     term: 'Nazorat zonasi',
-    hint: "Uskunadan tashqaridagi qo'zg'almas joy. Kamera titrasa, shu zonadagi harakat umumiy harakatdan ayiriladi.",
+    hint: "Uskunadan tashqaridagi qo'zg'almas joy. Kamera titrasa, shu zona bo'yicha kadr tekislanadi va qolgan titrash umumiy harakatdan ayiriladi.",
+  },
+  maxPause: {
+    term: 'Maks. pauza',
+    hint: "Ish davomida uskuna tinch turishi mumkin bo'lgan eng uzun vaqt (masalan, press har siklda tayanchda turadi). Bo'sh qoldirilsa — etalon sikldan avtomatik.",
   },
   excludeZone: {
     term: 'Istisno zonasi',
@@ -46,6 +50,30 @@ export const glossary = {
   referenceCycle: {
     term: 'Etalon sikl vaqti',
     hint: "Normal sikl davomiyligi. Undan sezilarli uzoq sikllar mikro-to'xtash hisoblanadi.",
+  },
+  methodZone: {
+    term: 'Zona harakati',
+    hint: "Ish vaqtini aniqlash usuli: ROI ichida harakatlanayotgan piksellar foizi bo'yicha holat, tayanch kadr yoki harakat cho'qqilari bo'yicha sikl. Katta harakatlanuvchi zona (konveyer, stanok) uchun.",
+  },
+  methodKeypoint: {
+    term: 'Nuqta kuzatuvi',
+    hint: "Ish vaqtini aniqlash usuli: uskunaning bitta nuqtasi (porshen, richag, robot qo'li) kuzatiladi. Nuqta etalon harakat pozitsiyalaridan (A → B → … → A) ketma-ket o'tsa — 1 sikl. Holat faqat sikllardan aniqlanadi.",
+  },
+  kpPoint: {
+    term: 'Kuzatiladigan nuqta',
+    hint: "Uskunaning harakatlanuvchi, teksturali (chegarasi, belgisi aniq) qismi. Tayanch kadrda tanlanadi va har kadrda shu ko'rinish qidiriladi.",
+  },
+  kpReference: {
+    term: 'Harakat etaloni',
+    hint: "Bitta to'liq siklning trayektoriyasidan olingan pozitsiyalar: A — boshlang'ich joy, B, C… — burilish nuqtalari. Grafikda bitta siklni belgilab olinadi, kadrda surib tuzatish mumkin.",
+  },
+  kpTolerance: {
+    term: 'Bardosh',
+    hint: "Nuqta pozitsiyaga qanchalik yaqin kelsa \"yetdi\" hisoblanadi — yo'l uzunligining foizi (kadrda doira bilan ko'rsatiladi). Kichik — aniqroq, lekin tebranishda sikl o'tkazib yuborilishi mumkin.",
+  },
+  kpWait: {
+    term: 'Kutish vaqti',
+    hint: "Oxirgi sikldan (yoki nuqta A dan chiqqanidan) keyin shuncha vaqt yangi sikl bo'lmasa — to'xtagan. Bo'sh qoldirilsa: min. to'xtash va 2 × etalon sikldan kattasi.",
   },
   homePosition: {
     term: 'Tayanch holat',

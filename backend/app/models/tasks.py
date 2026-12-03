@@ -62,3 +62,11 @@ class EquipmentConfig(TimestampMixin, Base):
     reference_cycle_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     auto_reference: Mapped[bool] = mapped_column(Boolean, default=True)
     micro_stop_factor: Mapped[float] = mapped_column(Float, default=1.5)
+    max_pause_sec: Mapped[float | None] = mapped_column(Float, nullable=True)  # None — avto (etalon sikldan)
+    signal_version: Mapped[int] = mapped_column(Integer, default=2, server_default="2")  # tayanch farqi shkalasi
+    # usul: zone — "Zona harakati" (ROI harakat foizi) | keypoint — "Nuqta kuzatuvi"
+    method: Mapped[str] = mapped_column(String(8), default="zone", server_default="zone")
+    kp_point: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)  # kuzatiladigan nuqta (0–1)
+    kp_patch: Mapped[float] = mapped_column(Float, default=0.05, server_default="0.05")  # shablon: kadr enining ulushi
+    kp_waypoints: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)  # etalon pozitsiyalar A, B, …
+    kp_tolerance_pct: Mapped[float] = mapped_column(Float, default=15.0, server_default="15")  # bardosh, yo'l %

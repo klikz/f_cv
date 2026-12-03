@@ -45,8 +45,21 @@ export type EquipmentConfig = {
   reference_cycle_sec: number | null
   auto_reference: boolean
   micro_stop_factor: number
+  max_pause_sec: number | null
   home_reference: string | null
+  signal_version: number
+  /** Ish vaqtini aniqlash usuli: zone — "Zona harakati", keypoint — "Nuqta kuzatuvi" */
+  method: EquipmentMethod
+  kp_point: Point | null
+  kp_patch: number
+  kp_waypoints: Point[] | null
+  kp_tolerance_pct: number
 }
+
+export type EquipmentMethod = 'zone' | 'keypoint'
+
+/** Hisobga ta'sir qiluvchi parametrlar (sinov/preview ham shu bilan). Shakllar (ROI, nuqta, pozitsiyalar) — alohida. */
+export type EquipmentParams = Omit<EquipmentConfig, 'stream' | 'roi_polygon' | 'control_zone' | 'exclude_zones' | 'home_reference' | 'signal_version' | 'kp_point' | 'kp_waypoints'>
 
 export const taskKeys = {
   tasks: (id: number) => ['tasks', id] as const,

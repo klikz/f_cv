@@ -2,11 +2,20 @@ import type Konva from 'konva'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Circle, Group, Image as KImage, Layer, Line, Shape as KShape, Stage, Text } from 'react-konva'
 import type { FeedHub } from '@/components/video/feed'
-import { containRect, drawOverlay, overlayPalette, type Rect } from '@/components/video/overlay'
+import { containRect, drawOverlay, overlayPalette, WAYPOINT_LABELS, type Rect } from '@/components/video/overlay'
 import type { FrameMeta, Point } from '@/lib/types'
 
-export type ShapeKind = 'polygon' | 'line'
-export type ShapeDef = { kind: ShapeKind; color: string; label: string; dash?: number[]; fillAlpha?: number }
+/** polygon — yopiq soha; line — 2 nuqtali chiziq; point — bitta nuqta; points — tartibli pozitsiyalar (A, B, …) halqasi */
+export type ShapeKind = 'polygon' | 'line' | 'point' | 'points'
+export type ShapeDef = {
+  kind: ShapeKind
+  color: string
+  label: string
+  dash?: number[]
+  fillAlpha?: number
+  /** points: har pozitsiya atrofidagi doira radiusi (kadr balandligi ulushida) — bardosh */
+  radius?: number | null
+}
 export type ShapeMap = Record<string, Point[] | null>
 
 type Props = {
@@ -38,7 +47,9 @@ function stripGeometry(meta: FrameMeta | undefined): FrameMeta | undefined {
   return {
     ...meta,
     counting: meta.counting ? { ...meta.counting, roi: null, line: null } : undefined,
-    equipment: meta.equipment ? { ...meta.equipment, roi: null, control_zone: null, exclude_zones: [] } : undefined,
+    equipment: meta.equipment
+      ? { ...meta.equipment, roi: null, control_zone: null, exclude_zones: [], keypoint: meta.equipment.keypoint ? { ...meta.equipment.keypoint, waypoints: [] } : undefined }
+      : undefined,
   }
 }
 
@@ -130,7 +141,8 @@ export function ShapeEditor({ hub, cameraId, defs, shapes, onChange, tool, onToo
   const finishPolygon = useCallback(() => {
     if (!tool) return
     const pts = shapes[tool] ?? []
-    if (defs[tool]?.kind === 'polygon' && pts.length >= 3) {
+    const kind = defs[tool]?.kind
+    if ((kind === 'polygon' && pts.length >= 3) || (kind === 'points' && pts.length >= 2)) {
       onChange({ ...shapes }, true)
       onToolDone()
     }
@@ -161,7 +173,7 @@ export function ShapeEditor({ hub, cameraId, defs, shapes, onChange, tool, onToo
         const pts = shapes[selected.key]
         if (!pts) return
         const def = defs[selected.key]
-        if (def.kind === 'polygon' && pts.length > 3) {
+        if ((def.kind === 'polygon' && pts.length > 3) || (def.kind === 'points' && pts.length > 2)) {
           onChange({ ...shapes, [selected.key]: pts.filter((_, i) => i !== selected.idx) }, true)
         }
         setSelected(null)
@@ -189,8 +201,13 @@ export function ShapeEditor({ hub, cameraId, defs, shapes, onChange, tool, onToo
     if (!p) return
     const def = defs[tool]
     const pts = shapes[tool] ?? []
-    if (def.kind === 'polygon') {
-      if (pts.length >= 3 && dist(toPx(pts[0]), p) < SNAP_PX / view.scale) {
+    if (def.kind === 'point') {
+      onChange({ ...shapes, [tool]: [toNorm(p.x, p.y)] }, true)
+      onToolDone()
+      return
+    }
+    if (def.kind === 'polygon' || def.kind === 'points') {
+      if (pts.length >= (def.kind === 'polygon' ? 3 : 2) && dist(toPx(pts[0]), p) < SNAP_PX / view.scale) {
         finishPolygon()
         return
       }
@@ -247,6 +264,73 @@ export function ShapeEditor({ hub, cameraId, defs, shapes, onChange, tool, onToo
   const sw = 2 / view.scale
   const r = 5 / view.scale
 
+  /** Nuqta (point) va pozitsiyalar halqasi (points): sudraladigan nuqtalar, A/B/… yorliqlari, bardosh doiralari. */
+  const renderPoints = (key: string, def: ShapeDef, pts: Point[], px: number[], drawing: boolean) => {
+    const many = def.kind === 'points'
+    return (
+      <Group key={key}>
+        {many && px.length >= 4 && (
+          <Line points={px} closed={!drawing} stroke={def.color} strokeWidth={sw} dash={(def.dash ?? [6, 4]).map((d) => d / view.scale)} listening={false} perfectDrawEnabled={false} />
+        )}
+        {pts.map((p, i) => {
+          const q = toPx(p)
+          const isSel = selected?.key === key && selected.idx === i
+          const first = drawing && many && i === 0 && pts.length >= 2
+          return (
+            <Group key={i}>
+              {many && def.radius ? <Circle x={q.x} y={q.y} radius={def.radius * rect.h} stroke={def.color} strokeWidth={1 / view.scale} fill={hexAlpha(def.color, 0.1)} listening={false} /> : null}
+              {!many && (
+                <>
+                  <Line points={[q.x - 12 / view.scale, q.y, q.x + 12 / view.scale, q.y]} stroke={def.color} strokeWidth={sw * 0.7} listening={false} />
+                  <Line points={[q.x, q.y - 12 / view.scale, q.x, q.y + 12 / view.scale]} stroke={def.color} strokeWidth={sw * 0.7} listening={false} />
+                </>
+              )}
+              <Circle
+                x={q.x}
+                y={q.y}
+                radius={(first ? r * 1.6 : isSel ? r * 1.4 : r) * (many ? 1 : 1.2)}
+                fill={isSel ? pal.warning : def.color}
+                stroke="#000"
+                strokeWidth={1 / view.scale}
+                draggable={!space}
+                onMouseDown={(e) => {
+                  e.cancelBubble = true
+                  setSelected({ key, idx: i })
+                }}
+                onClick={(e) => {
+                  if (first) {
+                    e.cancelBubble = true
+                    finishPolygon()
+                  }
+                }}
+                onDragMove={(e) => {
+                  const sp = { x: e.target.x(), y: e.target.y() }
+                  const next = [...pts]
+                  next[i] = toNorm(sp.x, sp.y)
+                  onChange({ ...shapes, [key]: next }, false)
+                }}
+                onDragEnd={() => onChange({ ...shapes }, true)}
+                onContextMenu={(e) => {
+                  e.evt.preventDefault()
+                  if (many && pts.length > 2) onChange({ ...shapes, [key]: pts.filter((_, j) => j !== i) }, true)
+                }}
+              />
+              <Text
+                x={q.x + 8 / view.scale}
+                y={q.y + (many ? -18 : 6) / view.scale}
+                text={many ? (WAYPOINT_LABELS[i] ?? String(i + 1)) : def.label}
+                fontSize={13 / view.scale}
+                fontStyle="bold"
+                fill={def.color}
+                listening={false}
+              />
+            </Group>
+          )
+        })}
+      </Group>
+    )
+  }
+
   return (
     <div ref={wrapRef} className={className} style={{ cursor: space ? 'grab' : tool ? 'crosshair' : 'default' }}>
       {size.w > 0 && (
@@ -288,6 +372,7 @@ export function ShapeEditor({ hub, cameraId, defs, shapes, onChange, tool, onToo
               const drawing = tool === key
               const closed = def.kind === 'polygon' && !drawing
               const preview = drawing && hover ? [...px, hover.x, hover.y] : px
+              if (def.kind === 'point' || def.kind === 'points') return renderPoints(key, def, pts, preview, drawing)
               return (
                 <Group key={key}>
                   <Line

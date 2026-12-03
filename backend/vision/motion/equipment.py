@@ -1,5 +1,10 @@
 """Uskuna ish vaqti vazifasi (camera-logic ichida): harakat signali, holat, sikllar. Snapshot saqlanmaydi.
 
+Ikki usul (`EquipmentConfig.method`):
+- `zone` — "Zona harakati": ROI ichidagi harakat foizi + tayanch kadrdan farq / cho'qqilar bo'yicha sikl;
+- `keypoint` — "Nuqta kuzatuvi": tanlangan nuqta kuzatiladi, etalon pozitsiyalardan ketma-ket o'tsa — sikl,
+  holat faqat sikllardan.
+
 - Xom signal faqat Redis'da (oxirgi ~3 soat, `fcv:signal:<kamera>` stream) — UI grafigi va sozlash uchun;
 - PostgreSQL ga: holat intervallari (smena chegarasida bo'linadi), sikl hodisalari, daqiqalik yig'indi.
 """
@@ -22,12 +27,15 @@ from app.models.equipment import CycleEvent, EquipmentInterval, EquipmentMinuteS
 from app.models.tasks import EquipmentConfig
 from app.services.images import abs_path, roi_crop_box
 from vision.logic.counting import SyncShifts
+from vision.motion.keypoint import PointTracker, pdist
 from vision.motion.signal import (
-    HomeCycleDetector,
+    Cycle,
+    CycleEngine,
+    EngineParams,
+    KeypointEngine,
     MotionMeter,
-    PeakCycleDetector,
-    ReferenceTracker,
-    StateMachine,
+    StateChange,
+    home_difference,
     motion_contours,
     polygon_mask,
 )
@@ -35,6 +43,7 @@ from vision.motion.signal import (
 log = logging.getLogger(__name__)
 
 SIGNAL_MAXLEN = 3 * 3600 * 10  # ~3 soat, 10 Hz
+TRAIL_SEC = 3.0  # overlay: nuqta izi
 
 
 def dt(ts: float) -> datetime:
@@ -51,10 +60,7 @@ class EquipmentTask:
         self.engine = logic.engine
         self.shifts = SyncShifts(self.engine)
         self.meter = MotionMeter()
-        self.sm = StateMachine()
-        self.home = HomeCycleDetector()
-        self.peaks = PeakCycleDetector()
-        self.ref = ReferenceTracker()
+        self.core: CycleEngine | KeypointEngine = CycleEngine()
         self.cfg = cfg
         self.smooth = 0.0
         self.home_diff = 0.0
@@ -68,7 +74,6 @@ class EquipmentTask:
         self.micro = 0
         self.last_cycle: float | None = None
         self.cycle_durs: list[float] = []
-        self.last_ts: float | None = None
         self.minute: int | None = None
         self.min_acc = [0.0, 0, 0.0]  # harakat yig'indisi, kadrlar, ish soniyalari
         self.contours: list = []
@@ -78,24 +83,32 @@ class EquipmentTask:
         self.mask_key: tuple | None = None
         self.idle_candidate_at = 0.0
         self.low_since: float | None = None
+        # nuqta kuzatuvi
+        self.tracker: PointTracker | None = None
+        self.tracker_key: tuple | None = None
+        self.track_ok = False
+        self.trail: list[tuple[float, float, float]] = []
+        self.aspect: float | None = None
         self.reload(cfg)
         self._recover()
 
     # ---------- konfiguratsiya / tiklanish ----------
+    @property
+    def keypoint(self) -> bool:
+        return getattr(self.cfg, "method", "zone") == "keypoint"
+
     def reload(self, cfg: EquipmentConfig) -> None:
         self.cfg = cfg
-        self.sm.threshold, self.sm.min_on, self.sm.min_off = cfg.motion_threshold, cfg.min_on_sec, cfg.min_off_sec
-        self.home.exit_thr, self.home.return_thr, self.home.k = (
-            cfg.home_exit_threshold,
-            cfg.home_return_threshold,
-            cfg.returns_per_cycle,
-        )
-        self.peaks.min_height, self.peaks.min_distance, self.peaks.k = (
-            cfg.peak_min_height,
-            cfg.peak_min_distance_sec,
-            cfg.returns_per_cycle,
-        )
-        self.ref.auto, self.ref.manual = cfg.auto_reference, cfg.reference_cycle_sec
+        params = EngineParams.of(cfg)
+        want = KeypointEngine if self.keypoint else CycleEngine
+        if not isinstance(self.core, want):
+            # usul almashdi: yangi dvigatel (etalon sikl tarixi saqlanadi), holat noldan
+            core = KeypointEngine(params, self.aspect or 16 / 9) if self.keypoint else CycleEngine(params)
+            for d in self.cycle_durs[:10]:
+                core.ref.add(d)
+            self.core = core
+        self.core.configure(params)
+        self.tracker_key = None
         self.mask_key = None
         self.home_img = None
         self.home_full = None
@@ -164,7 +177,8 @@ class EquipmentTask:
         if self.cycle_durs:
             self.last_cycle = self.cycle_durs[-1]
             for d in self.cycle_durs[:10]:
-                self.ref.add(d)
+                self.core.ref.add(d)
+            self.core.configure(self.core.p)
 
     # ---------- intervallar ----------
     def _open_interval(self, state: str, start: float) -> None:
@@ -236,6 +250,29 @@ class EquipmentTask:
             self.home_img = cv2.resize(self.home_full[by1:by2, bx1:bx2], (sh[1], sh[0]), interpolation=cv2.INTER_AREA)
 
     def process(self, seq: int, ts: float, frame: np.ndarray) -> None:
+        if self.keypoint:
+            self._process_keypoint(ts, frame)
+        else:
+            self._process_zone(ts, frame)
+
+    def _apply(self, ts: float, prev_state: str, events: list) -> None:
+        """Dvigatel hodisalari → vaqt hisobi, intervallar, sikllar (ikkala usul uchun umumiy)."""
+        # vaqt hisobi (holat orqaga sanab almashsa — tuzatish bilan; bazadagi intervallar bilan mos)
+        self.run_sec += self.core.d_run
+        self.stop_sec += self.core.d_stop
+        self._minute_acc(ts, self.smooth, self.core.d_run)
+        for e in events:
+            if isinstance(e, StateChange):
+                self._open_interval(e.state, e.since)
+                if prev_state != "unknown" or e.state == "running":
+                    self._emit_state(e.state, e.since)
+                prev_state = e.state
+            elif isinstance(e, Cycle):
+                self._record_cycle(e)
+
+    def _process_zone(self, ts: float, frame: np.ndarray) -> None:
+        core = self.core
+        assert isinstance(core, CycleEngine)
         h, w = frame.shape[:2]
         self._prepare_masks(w, h)
         roi_m, ctrl, sh = self.masks  # type: ignore[misc]
@@ -245,39 +282,16 @@ class EquipmentTask:
         pct, cpct = self.meter.measure(g, roi_m, ctrl)
         corrected = max(0.0, pct - cpct)  # nazorat zonasi: kamera titrashi ayiriladi
         self.smooth = 0.6 * self.smooth + 0.4 * corrected
-        # tayanch holatdan farq
+        # tayanch holatdan farq (yorug'likka chidamli)
         if self.home_img is not None:
             ref = self.home_img
-            d = cv2.absdiff(cv2.GaussianBlur(g, (5, 5), 0), cv2.GaussianBlur(ref, (5, 5), 0))
-            self.home_diff = (
-                float(np.mean(d[roi_m > 0]) / 255.0 * 100.0 * 4) if roi_m is not None else float(np.mean(d) / 2.55)
-            )
-            # yorug'lik o'zgarishiga moslashish: tayanchda va tinch paytda sekin yangilash
-            if self.home.at_home and self.smooth < self.cfg.motion_threshold * 0.5:
+            self.home_diff = home_difference(g, ref, roi_m)
+            # sekin yorug'lik o'zgarishiga moslashish: tayanchda va tinch paytda sekin yangilash
+            if core.home.at_home and self.smooth < self.cfg.motion_threshold * 0.5:
                 self.home_img = cv2.addWeighted(ref, 0.995, g, 0.005, 0)
-        prev_state = self.sm.state
-        changed = self.sm.update(self.smooth, ts)
-        if changed:
-            self._open_interval(changed, self.sm.since)
-            if prev_state != "unknown" or changed == "running":
-                self._emit_state(changed, self.sm.since)
-        # vaqt hisobi
-        if self.last_ts is not None:
-            dtm = min(1.0, ts - self.last_ts)
-            if self.sm.state == "running":
-                self.run_sec += dtm
-            elif self.sm.state == "stopped":
-                self.stop_sec += dtm
-            self._minute_acc(ts, self.smooth, dtm if self.sm.state == "running" else 0.0)
-        self.last_ts = ts
-        # sikllar
-        cyc = None
-        if self.cfg.cycle_mode == "home" and self.home_img is not None:
-            cyc = self.home.update(self.home_diff, ts)
-        elif self.cfg.cycle_mode == "peaks":
-            cyc = self.peaks.update(self.smooth, ts)
-        if cyc:
-            self._record_cycle(*cyc)
+        prev_state = core.sm.state
+        events = core.step(ts, self.smooth, self.home_diff, self.home_img is not None)
+        self._apply(ts, prev_state, events)
         # tinch holat kadri (tayanch taklifi uchun)
         if self.smooth < self.cfg.motion_threshold * 0.3:
             self.low_since = self.low_since or ts
@@ -289,10 +303,65 @@ class EquipmentTask:
         self.contours = motion_contours(self.meter.last_mask, self.box, self.scale, (w, h))
         self.r.xadd(
             keys.motion_signal(self.cam_id),
-            {"t": f"{ts:.2f}", "m": f"{self.smooth:.2f}", "h": f"{self.home_diff:.2f}", "s": self.sm.state[0]},
+            {"t": f"{ts:.2f}", "m": f"{self.smooth:.2f}", "h": f"{self.home_diff:.2f}", "s": core.sm.state[0]},
             maxlen=SIGNAL_MAXLEN,
             approximate=True,
         )
+
+    # ---------- nuqta kuzatuvi ----------
+    def _prepare_tracker(self, w: int, h: int) -> None:
+        cfg = self.cfg
+        key = (w, h, cfg.home_reference, json.dumps(cfg.kp_point), cfg.kp_patch, json.dumps(cfg.roi_polygon))
+        if key == self.tracker_key:
+            return
+        self.tracker_key = key
+        self.tracker, self.trail, self.track_ok = None, [], False
+        self.aspect = aspect = w / max(1, h)
+        self.r.set(keys.motion_meta(self.cam_id), json.dumps({"aspect": round(aspect, 5)}))
+        if isinstance(self.core, KeypointEngine):
+            self.core.set_aspect(aspect)
+        if self.home_full is None or not cfg.kp_point:
+            return
+        box = None
+        if cfg.roi_polygon:
+            xs, ys = [p[0] for p in cfg.roi_polygon], [p[1] for p in cfg.roi_polygon]
+            box = (min(xs), min(ys), max(xs), max(ys))
+        self.tracker = PointTracker(
+            self.home_full, (float(cfg.kp_point[0]), float(cfg.kp_point[1])), float(cfg.kp_patch or 0.05), box
+        )
+
+    def _process_keypoint(self, ts: float, frame: np.ndarray) -> None:
+        core = self.core
+        assert isinstance(core, KeypointEngine)
+        h, w = frame.shape[:2]
+        self._prepare_tracker(w, h)
+        pos: tuple[float, float] | None = None
+        conf = 0.0
+        if self.tracker is not None:
+            res = self.tracker.track(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+            self.track_ok, conf = res.ok, res.conf
+            if res.ok:
+                pos = (res.x, res.y)
+        else:
+            self.track_ok = False
+        # grafik signali: A dan masofa — yo'l uzunligining %i (etalon bo'lsa), aks holda kadr balandligining %i
+        if pos is not None:
+            det = core.det
+            if det.active:
+                self.smooth = pdist(pos, det.waypoints[0], core.aspect) / det.stroke * 100.0
+            elif self.cfg.kp_point:
+                kp = (float(self.cfg.kp_point[0]), float(self.cfg.kp_point[1]))
+                self.smooth = pdist(pos, kp, core.aspect) * 100.0
+            self.trail.append((ts, pos[0], pos[1]))
+        while self.trail and ts - self.trail[0][0] > TRAIL_SEC:
+            self.trail.pop(0)
+        prev_state = core.sm.state
+        events = core.step(ts, pos)
+        self._apply(ts, prev_state, events)
+        fields = {"t": f"{ts:.2f}", "m": f"{self.smooth:.2f}", "s": core.sm.state[0], "c": f"{conf:.2f}"}
+        if pos is not None:
+            fields["x"], fields["y"] = f"{pos[0]:.5f}", f"{pos[1]:.5f}"
+        self.r.xadd(keys.motion_signal(self.cam_id), fields, maxlen=SIGNAL_MAXLEN, approximate=True)
 
     def _save_candidate(self, frame: np.ndarray) -> None:
         from app.core.files import atomic_write_bytes
@@ -304,18 +373,8 @@ class EquipmentTask:
                 task_dir(self.logic.images_root, self.cam_id, "equipment") / "home_candidate.jpg", buf.tobytes()
             )
 
-    def _record_cycle(self, start: float, end: float) -> None:
-        # to'liq davr: oldingi sikl tugashidan shu sikl tugashigacha (uskuna to'xtamagan bo'lsa)
-        prev = getattr(self, "prev_cycle_end", None)
-        self.prev_cycle_end = end
-        if prev is not None and self.sm.state == "running" and end - prev < 600:
-            start = prev
-        dur = end - start
-        if dur <= 0.2:
-            return
-        ref = self.ref.value
-        self.ref.add(dur)
-        micro = bool(ref and dur > ref * float(self.cfg.micro_stop_factor))
+    def _record_cycle(self, c: Cycle) -> None:
+        start, end, dur, ref, micro = c.start, c.end, c.duration, c.reference, c.micro
         self.cycles += 1
         self.micro += int(micro)
         self.last_cycle = dur
@@ -350,7 +409,7 @@ class EquipmentTask:
                             camera_id=self.cam_id,
                             minute=dt(self.minute * 60),
                             avg_motion=round(s_ / n, 3),
-                            run_seconds=round(min(60.0, run), 2),
+                            run_seconds=round(min(60.0, max(0.0, run)), 2),
                         )
                     )
                     s.commit()
@@ -365,23 +424,42 @@ class EquipmentTask:
         key = (m.shift_id, m.shift_date) if m else None
         if key != self.shift_key:
             # smena almashdi: ochiq intervalni chegarada bo'lish, hisoblagichlar noldan
-            if self.interval_id and self.sm.state in ("running", "stopped"):
-                self._open_interval(self.sm.state, now)
+            if self.interval_id and self.core.sm.state in ("running", "stopped"):
+                self._open_interval(self.core.sm.state, now)
             self._load_shift_totals()
 
     def on_stream_lost(self) -> None:
         now = time.time()
-        if self.sm.set_unknown(now):
+        if self.core.stream_lost(now):
             self._open_interval("unknown", now)
             self.meter.reset()
-            self.last_ts = None
 
     def overlay(self) -> dict[str, Any]:
+        if isinstance(self.core, KeypointEngine):
+            det = self.core.det
+            return {
+                "roi": self.cfg.roi_polygon,
+                "control_zone": None,
+                "exclude_zones": [],
+                "state": self.core.sm.state,
+                "motion": [],
+                "motion_pct": round(self.smooth, 2),
+                "keypoint": {
+                    "point": [round(self.trail[-1][1], 4), round(self.trail[-1][2], 4)]
+                    if self.track_ok and self.trail
+                    else None,
+                    "trail": [[round(x, 4), round(y, 4)] for _, x, y in self.trail[::2]],
+                    "waypoints": [list(p) for p in det.waypoints],
+                    "radius": round(det.radius, 4) if det.active else None,  # kadr balandligi ulushida
+                    "next": det.next_index if det.active else None,
+                    "lost": not self.track_ok,
+                },
+            }
         return {
             "roi": self.cfg.roi_polygon,
             "control_zone": self.cfg.control_zone,
             "exclude_zones": self.cfg.exclude_zones or [],
-            "state": self.sm.state,
+            "state": self.core.sm.state,
             "motion": self.contours,
             "motion_pct": round(self.smooth, 2),
         }
@@ -390,19 +468,21 @@ class EquipmentTask:
         total = self.run_sec + self.stop_sec
         avg = float(np.mean(self.cycle_durs[-50:])) if self.cycle_durs else None
         return {
-            "state": self.sm.state,
-            "state_since": self.sm.since or None,
+            "state": self.core.sm.state,
+            "state_since": self.core.sm.since or None,
             "run_seconds": round(self.run_sec, 1),
             "stop_seconds": round(self.stop_sec, 1),
             "cycles": self.cycles,
             "last_cycle_sec": round(self.last_cycle, 2) if self.last_cycle else None,
             "avg_cycle_sec": round(avg, 2) if avg else None,
-            "reference_cycle_sec": round(self.ref.value, 2) if self.ref.value else None,
+            "reference_cycle_sec": round(ref, 2) if (ref := self.core.ref.value) else None,
             "utilization_pct": round(self.run_sec / total * 100, 1) if total > 0 else None,
             "motion_pct": round(self.smooth, 2),
             "home_diff": round(self.home_diff, 2),
             "micro_stops": self.micro,
-            "has_home": self.home_img is not None,
+            "has_home": self.home_img is not None or (self.keypoint and self.home_full is not None),
+            "method": "keypoint" if self.keypoint else "zone",
+            "tracking": ("ok" if self.track_ok else "lost") if self.keypoint else None,
         }
 
     def close(self) -> None:

@@ -161,7 +161,65 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, r: Rect, meta: FrameM
     if (e.roi) drawPolygon(ctx, r, e.roi, col, 0.08, sc.line * 1.2)
     if (e.control_zone) drawPolygon(ctx, r, e.control_zone, pal.roi, 0.05, sc.line, [4, 4])
     for (const z of e.exclude_zones ?? []) drawPolygon(ctx, r, z, pal.neutral, 0.25, sc.line, [2, 3])
+    if (e.keypoint) drawKeypoint(ctx, r, e.keypoint, col, sc)
   }
+}
+
+export const WAYPOINT_LABELS = 'ABCDEFGH'
+
+/** Nuqta kuzatuvi: etalon pozitsiyalar (bardosh doirasi bilan), nuqta izi va joriy pozitsiya. */
+function drawKeypoint(ctx: CanvasRenderingContext2D, r: Rect, k: NonNullable<NonNullable<FrameMeta['equipment']>['keypoint']>, col: string, sc: ReturnType<typeof overlayScale>) {
+  const pal = overlayPalette()
+  ctx.save()
+  const wps = k.waypoints ?? []
+  if (wps.length >= 2) {
+    drawPolygon(ctx, r, wps, pal.roi, 0, sc.line * 0.7, [5, 4])
+    wps.forEach((p, i) => {
+      const [x, y] = P(r, p)
+      const next = k.next === i
+      if (k.radius) {
+        ctx.beginPath()
+        ctx.arc(x, y, k.radius * r.h, 0, Math.PI * 2)
+        ctx.setLineDash([])
+        ctx.lineWidth = next ? sc.line * 1.4 : sc.line * 0.8
+        ctx.strokeStyle = next ? pal.warning : pal.roi
+        ctx.globalAlpha = 0.12
+        ctx.fillStyle = next ? pal.warning : pal.roi
+        ctx.fill()
+        ctx.globalAlpha = 1
+        ctx.stroke()
+      }
+      label(ctx, WAYPOINT_LABELS[i] ?? String(i + 1), x + 4, y - 4, next ? pal.warning : pal.roi, sc.font)
+    })
+  }
+  const tr = k.trail ?? []
+  if (tr.length >= 2) {
+    ctx.beginPath()
+    tr.forEach((p, i) => {
+      const [x, y] = P(r, p)
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
+    })
+    ctx.setLineDash([])
+    ctx.lineWidth = sc.line
+    ctx.strokeStyle = pal.warning
+    ctx.globalAlpha = 0.7
+    ctx.stroke()
+    ctx.globalAlpha = 1
+  }
+  const cur = k.point ?? tr[tr.length - 1]
+  if (cur) {
+    const [x, y] = P(r, cur)
+    ctx.beginPath()
+    ctx.arc(x, y, Math.max(4, sc.line * 3), 0, Math.PI * 2)
+    ctx.fillStyle = k.lost ? pal.neutral : col
+    ctx.fill()
+    ctx.lineWidth = 1.5
+    ctx.strokeStyle = '#000'
+    ctx.stroke()
+    if (k.lost) label(ctx, "Nuqta yo'qoldi", x + 8, y - 8, pal.danger, sc.font)
+  }
+  ctx.restore()
 }
 
 /** Kadrni konteynerga sig'dirish (object-fit: contain). */

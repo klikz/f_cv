@@ -45,3 +45,183 @@ async def test_validation(client):
         json={"roi_polygon": [[0, 0], [1, 0], [1, 1]], "exclude_zones": [[[0.1, 0.1], [0.2, 0.1], [0.2, 0.2]]]},
     )
     assert r.status_code == 200 and len(r.json()["exclude_zones"]) == 1
+
+
+async def test_equipment_preview_and_calibrate(client, redis):
+    import time
+
+    from app.core import keys
+
+    cid = await _cam(client, sub=False)
+    e = (await client.put(f"/api/cameras/{cid}/equipment", json={"max_pause_sec": 4})).json()
+    assert e["max_pause_sec"] == 4 and e["signal_version"] == 2
+    # signal: 30 s tinch, keyin 60 s press (1 s harakat / 2 s tinch), 10 Hz
+    t0 = time.time() - 95
+    vals = [0.2] * 300 + ([9.0] * 10 + [0.2] * 20) * 20
+    for i, v in enumerate(vals):
+        ts = t0 + i * 0.1
+        await redis.xadd(
+            keys.motion_signal(cid), {"t": f"{ts:.2f}", "m": f"{v:.2f}", "h": "0", "s": "u"}, id=f"{int(ts * 1000)}-0"
+        )
+
+    r = await client.post(
+        f"/api/cameras/{cid}/equipment/calibrate", json={"stop": [t0 + 2, t0 + 28], "run": [t0 + 31, t0 + 89]}
+    )
+    assert r.status_code == 200, r.text
+    sg = r.json()
+    assert (
+        0.3 < sg["motion_threshold"] < 9
+        and sg["max_pause_sec"] >= 2
+        and abs(sg["period_sec"] - 3) < 0.3
+        and sg["returns_per_cycle"] == 1
+    )
+
+    params = {"motion_threshold": sg["motion_threshold"], "max_pause_sec": sg["max_pause_sec"], "cycle_mode": "peaks"}
+    r = await client.post(f"/api/cameras/{cid}/equipment/preview", json={"params": params, "seconds": 120})
+    assert r.status_code == 200, r.text
+    p = r.json()
+    assert p["summary"]["cycles"] >= 15
+    assert [iv[0] for iv in p["intervals"]][-1] == "running"
+
+    r = await client.post(f"/api/cameras/{cid}/equipment/calibrate", json={"run": [t0 + 5, t0 + 3]})
+    assert r.status_code == 422
+
+
+async def test_equipment_keypoint_config_teach_preview(client, redis):
+    import json
+    import time
+
+    from app.core import keys
+
+    cid = await _cam(client, sub=False)
+    # usul nomi: eski qatorlar va standart — "zona harakati"
+    e = (await client.get(f"/api/cameras/{cid}/equipment")).json()
+    assert e["method"] == "zone" and e["kp_point"] is None and e["kp_tolerance_pct"] == 15
+
+    bad = [
+        {"method": "pose"},
+        {"method": "keypoint", "kp_point": [1.2, 0.5]},
+        {"method": "keypoint", "kp_waypoints": [[0.5, 0.5]]},
+        {"method": "keypoint", "kp_tolerance_pct": 80},
+    ]
+    for b in bad:
+        assert (await client.put(f"/api/cameras/{cid}/equipment", json=b)).status_code == 422, b
+
+    r = await client.put(f"/api/cameras/{cid}/equipment", json={"method": "keypoint", "kp_point": [0.5, 0.3]})
+    assert r.status_code == 200 and r.json()["kp_point"] == [0.5, 0.3]
+    t = (await client.get(f"/api/cameras/{cid}/tasks")).json()["tasks"]["equipment"]
+    # ROI talab qilinmaydi; tayanch kadr va etalon yo'q
+    assert not any("ROI" in i for i in t["issues"])
+    assert any("Tayanch kadr" in i for i in t["issues"]) and any("etaloni" in i for i in t["issues"])
+    assert not t["configured"]
+
+    # trayektoriya: A(0.5,0.3) ↔ B(0.5,0.7), 1 s A da, 1 s pastga, 1 s yuqoriga; 10 Hz, 60 s
+    await redis.set(keys.motion_meta(cid), json.dumps({"aspect": 16 / 9}))
+    t0 = time.time() - 65
+    for i in range(600):
+        ph = (i % 30) / 10
+        y = 0.3 if ph < 1 else 0.3 + 0.4 * (ph - 1) if ph < 2 else 0.7 - 0.4 * (ph - 2)
+        ts = t0 + i * 0.1
+        f = {"t": f"{ts:.2f}", "m": "0", "s": "u", "c": "0.95", "x": "0.5", "y": f"{y:.4f}"}
+        if 100 <= i < 103:  # kuzatuv qisqa yo'qoldi
+            f = {"t": f"{ts:.2f}", "m": "0", "s": "u", "c": "0.2"}
+        await redis.xadd(keys.motion_signal(cid), f, id=f"{int(ts * 1000)}-0")
+
+    sig = (await client.get(f"/api/cameras/{cid}/equipment/signal", params={"seconds": 120})).json()["points"]
+    assert len(sig[0]) == 6 and any(p[4] is None for p in sig)
+
+    r = await client.post(f"/api/cameras/{cid}/equipment/keypoint/teach", json={"start": t0 + 30, "end": t0 + 33})
+    assert r.status_code == 200, r.text
+    tc = r.json()
+    wps = tc["waypoints"]
+    assert len(wps) == 2 and abs(wps[0][1] - 0.3) < 0.03 and abs(wps[1][1] - 0.7) < 0.03, tc
+    assert (
+        await client.post(f"/api/cameras/{cid}/equipment/keypoint/teach", json={"start": t0, "end": t0 + 0.2})
+    ).status_code == 422
+
+    params = {"method": "keypoint", "kp_waypoints": wps, "kp_tolerance_pct": tc["tolerance_pct"]}
+    r = await client.post(f"/api/cameras/{cid}/equipment/preview", json={"params": params, "seconds": 120})
+    assert r.status_code == 200, r.text
+    p = r.json()
+    assert 18 <= p["summary"]["cycles"] <= 20 and p["summary"]["mode"] == "keypoint", p["summary"]
+    assert [iv[0] for iv in p["intervals"]][-1] == "running"
+
+    r = await client.put(f"/api/cameras/{cid}/equipment", json={**params, "kp_point": [0.5, 0.3]})
+    assert r.status_code == 200 and r.json()["kp_waypoints"] == [list(w) for w in wps]
+
+
+async def test_equipment_task_keypoint_live(client, redis, tmp_path):
+    """Jonli vazifa (camera-logic) nuqta kuzatuvi usulida: sintetik kadrlarda nuqta A ↔ B yuradi."""
+    from types import SimpleNamespace
+
+    import cv2
+    import numpy as np
+    from redis import Redis
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from app.core import keys
+    from app.core.config import get_settings
+    from app.models.equipment import CycleEvent, EquipmentInterval
+    from vision.logic.worker import sync_db_url
+    from vision.motion.equipment import EquipmentTask
+
+    cid = await _cam(client, sub=False)
+    rng = np.random.default_rng(1)
+    bg = cv2.GaussianBlur(rng.integers(0, 255, (360, 640, 3), dtype=np.uint8), (5, 5), 0)
+    obj = cv2.normalize(
+        cv2.GaussianBlur(rng.integers(0, 255, (40, 40, 3), dtype=np.uint8), (3, 3), 0), None, 0, 255, cv2.NORM_MINMAX
+    )
+
+    def frame(cy: int) -> np.ndarray:
+        f = bg.copy()
+        f[cy - 20 : cy + 20, 300:340] = obj
+        return f
+
+    home = tmp_path / "home.png"
+    cv2.imwrite(str(home), frame(100))
+    cfg = SimpleNamespace(
+        method="keypoint",
+        home_reference=str(home),
+        kp_point=[320 / 640, 100 / 360],
+        kp_patch=0.06,
+        kp_waypoints=[[0.5, 100 / 360], [0.5, 260 / 360]],
+        kp_tolerance_pct=15,
+        roi_polygon=None,
+        control_zone=None,
+        exclude_zones=[],
+        min_off_sec=5,
+        max_pause_sec=None,
+        auto_reference=True,
+        reference_cycle_sec=None,
+        micro_stop_factor=1.5,
+    )
+    r = Redis.from_url(get_settings().redis_url, decode_responses=True)
+    eng = create_engine(sync_db_url())
+    logic = SimpleNamespace(camera_id=cid, r=r, engine=eng, images_root=tmp_path)
+    task = EquipmentTask(logic, cfg)
+    # 6 sikl: 1 s A da, 1.6 s pastga, 1.6 s yuqoriga (10 Hz), keyin 15 s A da tinch
+    ys = []
+    for _ in range(6):
+        ys += [100] * 10 + list(np.linspace(100, 260, 16).astype(int)) + list(np.linspace(260, 100, 16).astype(int))
+    ys += [100] * 150
+    import time as _t
+
+    t0 = _t.time() - len(ys) * 0.1
+    for i, y in enumerate(ys):
+        task.process(i, t0 + i * 0.1, frame(int(y)))
+    live = task.live()
+    assert live["method"] == "keypoint" and live["tracking"] == "ok", live
+    assert live["cycles"] == 6 and live["state"] == "stopped", live
+    ov = task.overlay()["keypoint"]
+    assert ov["point"] and len(ov["waypoints"]) == 2 and ov["radius"] > 0
+    last = r.xrevrange(keys.motion_signal(cid), count=1)[0][1]
+    assert {"x", "y", "c"} <= last.keys()
+    task.close()
+    with Session(eng) as s:
+        states = [
+            iv.state for iv in s.execute(select(EquipmentInterval).order_by(EquipmentInterval.start_ts)).scalars()
+        ]
+        n_cycles = len(s.execute(select(CycleEvent)).scalars().all())
+    assert states == ["stopped", "running", "stopped"] and n_cycles == 6, states
+    eng.dispose()

@@ -57,6 +57,11 @@ def motion_signal(camera_id: int) -> str:
     return f"{P}signal:{camera_id}"
 
 
+def motion_meta(camera_id: int) -> str:
+    """Signal metama'lumoti (JSON): kadr nisbati `aspect` — nuqta kuzatuvi masofalari uchun."""
+    return f"{P}signal-meta:{camera_id}"
+
+
 INFERENCE_PAUSED = P + "inference:paused"  # train paytida o'rnatiladi
 INFERENCE_STATS = P + "inference:stats"
 INFERENCE_REQ = P + "inference:req"

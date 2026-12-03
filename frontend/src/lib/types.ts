@@ -79,6 +79,8 @@ export type EquipmentLive = {
   utilization_pct: number | null
   motion_pct: number | null
   micro_stops: number
+  method?: 'zone' | 'keypoint'
+  tracking?: 'ok' | 'lost' | null
 }
 
 export type CameraLive = {
@@ -131,5 +133,14 @@ export type FrameMeta = {
     state: 'running' | 'stopped' | 'unknown'
     motion: Point[][] // harakat konturlari (0–1)
     motion_pct?: number
+    /** Nuqta kuzatuvi usuli */
+    keypoint?: {
+      point: Point | null
+      trail: Point[]
+      waypoints: Point[]
+      radius: number | null // kadr balandligi ulushida
+      next: number | null
+      lost: boolean
+    }
   }
 }

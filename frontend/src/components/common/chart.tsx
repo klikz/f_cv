@@ -1,3 +1,4 @@
+import type { ECharts } from 'echarts'
 import ReactECharts from 'echarts-for-react'
 import { useMemo } from 'react'
 import { useTheme } from '@/lib/theme'
@@ -37,6 +38,18 @@ export function baseOption(t: ReturnType<typeof useChartTheme>) {
   }
 }
 
-export function Chart({ option, height = 220, className, onEvents }: { option: object; height?: number | string; className?: string; onEvents?: Record<string, (e: unknown) => void> }) {
-  return <ReactECharts option={option} style={{ height, width: '100%' }} className={className} notMerge lazyUpdate opts={{ renderer: 'canvas' }} onEvents={onEvents} />
+export function Chart({
+  option,
+  height = 220,
+  className,
+  onEvents,
+  onReady,
+}: {
+  option: object
+  height?: number | string
+  className?: string
+  onEvents?: Record<string, (e: unknown) => void>
+  onReady?: (chart: ECharts) => void
+}) {
+  return <ReactECharts option={option} style={{ height, width: '100%' }} className={className} notMerge lazyUpdate opts={{ renderer: 'canvas' }} onEvents={onEvents} onChartReady={onReady} />
 }
