@@ -57,6 +57,7 @@ export function EquipmentSignal({
   onCalibrate,
   hasWaypoints = false,
   onTeach,
+  pendingMethod = null,
 }: {
   cameraId: number
   config: EquipmentParams & { kp_waypoints?: Point[] | null }
@@ -67,6 +68,8 @@ export function EquipmentSignal({
   /** Nuqta kuzatuvi: saqlangan yoki tahrirdagi etalon bor (grafik birligi — yo'l %) */
   hasWaypoints?: boolean
   onTeach?: (r: TeachResult) => void
+  /** Hisoblash usuli tanlovi o'zgargan, hali saqlanmagan: eski usul signali ko'rsatilmaydi */
+  pendingMethod?: { from: string; to: string } | null
 }) {
   const kp = config.method === 'keypoint'
   const t = useChartTheme()
@@ -227,6 +230,17 @@ export function EquipmentSignal({
   }
 
   const ps = preview?.summary
+  if (pendingMethod)
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-1 text-center text-sm">
+        <span className="font-medium">
+          Hisoblash usuli: {pendingMethod.from} → {pendingMethod.to}
+        </span>
+        <span className="max-w-xl text-xs text-muted-foreground">
+          Saqlang — «{pendingMethod.from}» hisobi to'liq to'xtaydi, uning signali tozalanadi va shu yerda «{pendingMethod.to}» signali chiqa boshlaydi.
+        </span>
+      </div>
+    )
   return (
     <div className="flex h-full flex-col gap-1">
       <div className="flex items-center justify-between gap-2 px-1 text-xs text-muted-foreground">

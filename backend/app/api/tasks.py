@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy import select
 
 from app.api.deps import RedisDep, SessionDep, not_found
+from app.core import keys
 from app.models.cameras import Camera
 from app.models.tasks import TASK_TYPES, CameraTask, CountingConfig, EquipmentConfig
 from app.schemas.tasks import AnalysisStreamIn, CountingConfigIO, EquipmentConfigIO, TasksOut, TaskState, TaskToggle
@@ -182,6 +183,7 @@ async def put_equipment(
     if e is None:
         e = EquipmentConfig(camera_id=camera_id)
         session.add(e)
+    old_method = e.method or "zone"
     vals = data.model_dump(exclude={"home_reference"})
     vals["stream"] = cam.analysis_stream
     vals["signal_version"] = 2  # saqlangan chegaralar joriy (yorug'likka chidamli) shkalada
@@ -194,5 +196,8 @@ async def put_equipment(
             v = [[list(p) for p in z] for z in v]
         setattr(e, k, v)
     await session.commit()
+    if e.method != old_method:
+        # faqat bitta usul faol: eski usul signali tozalanadi (grafik va sinov yangi usuldan boshlanadi)
+        await redis.delete(keys.motion_signal(camera_id))
     await bus.task_changed(redis, camera_id, "equipment")
     return EquipmentConfigIO.model_validate(e, from_attributes=True)

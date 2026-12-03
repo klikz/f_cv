@@ -225,3 +225,38 @@ async def test_equipment_task_keypoint_live(client, redis, tmp_path):
         n_cycles = len(s.execute(select(CycleEvent)).scalars().all())
     assert states == ["stopped", "running", "stopped"] and n_cycles == 6, states
     eng.dispose()
+
+
+async def test_equipment_methods_exclusive(client, redis):
+    """Faqat bitta usul faol: boshqa usul amallari rad etiladi, signali ko'rsatilmaydi, almashtirilganda tozalanadi."""
+    import time
+
+    from app.core import keys
+
+    cid = await _cam(client, sub=False)
+    now = time.time()
+    zone = {"t": f"{now - 2:.2f}", "m": "3.0", "h": "0", "s": "r"}
+    kp = {"t": f"{now - 1:.2f}", "m": "40", "s": "r", "c": "0.9", "x": "0.5", "y": "0.4"}
+    for f in (zone, kp):
+        await redis.xadd(keys.motion_signal(cid), f, id=f"{int(float(f['t']) * 1000)}-0")
+
+    # zona harakati (standart): faqat zona yozuvlari; nuqta kuzatuvi amali — 409
+    pts = (await client.get(f"/api/cameras/{cid}/equipment/signal")).json()["points"]
+    assert len(pts) == 1 and len(pts[0]) == 4
+    r = await client.post(f"/api/cameras/{cid}/equipment/keypoint/teach", json={"start": now - 5, "end": now})
+    assert r.status_code == 409
+
+    # usul almashtirildi — eski signal tozalanadi, zona amallari — 409
+    r = await client.put(f"/api/cameras/{cid}/equipment", json={"method": "keypoint", "kp_point": [0.5, 0.4]})
+    assert r.status_code == 200 and await redis.xlen(keys.motion_signal(cid)) == 0
+    for f in (zone, kp):
+        await redis.xadd(keys.motion_signal(cid), f, id=f"{int(float(f['t']) * 1000)}-0")
+    pts = (await client.get(f"/api/cameras/{cid}/equipment/signal")).json()["points"]
+    assert len(pts) == 1 and pts[0][4:] == [0.5, 0.4]
+    assert (await client.post(f"/api/cameras/{cid}/equipment/autodetect")).status_code == 409
+    r = await client.post(f"/api/cameras/{cid}/equipment/calibrate", json={"run": [now - 5, now]})
+    assert r.status_code == 409
+
+    # bir xil usulda qayta saqlash signalni o'chirmaydi
+    await client.put(f"/api/cameras/{cid}/equipment", json={"method": "keypoint", "kp_point": [0.5, 0.4]})
+    assert await redis.xlen(keys.motion_signal(cid)) == 2

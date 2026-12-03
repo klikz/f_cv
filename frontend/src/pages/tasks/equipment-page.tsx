@@ -7,7 +7,9 @@ import { HintIcon, Term } from '@/components/common/term'
 import { ShapeEditor, useShapeHistory, type ShapeDef, type ShapeMap } from '@/components/draw/shape-editor'
 import { overlayPalette } from '@/components/video/overlay'
 import { useCameraFeed } from '@/components/video/use-feed'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -42,10 +44,11 @@ function strokeOf(wps: Point[], aspect: number) {
   return best
 }
 
-const METHODS: { value: EquipmentMethod; term: 'methodZone' | 'methodKeypoint' }[] = [
-  { value: 'zone', term: 'methodZone' },
-  { value: 'keypoint', term: 'methodKeypoint' },
+const METHODS: { value: EquipmentMethod; term: 'methodZone' | 'methodKeypoint'; desc: string }[] = [
+  { value: 'zone', term: 'methodZone', desc: "ROI ichidagi harakat foizi bo'yicha holat va sikl" },
+  { value: 'keypoint', term: 'methodKeypoint', desc: "Bitta nuqtaning etalon pozitsiyalar bo'yicha harakati" },
 ]
+const methodName = (m: EquipmentMethod) => glossary[m === 'zone' ? 'methodZone' : 'methodKeypoint'].term
 
 export function EquipmentPage() {
   const id = Number(useParams().id)
@@ -105,6 +108,9 @@ export function EquipmentPage() {
   const paramsDirty = JSON.stringify(params) !== JSON.stringify(initialParams)
   const dirty = shapesDirty || paramsDirty || wpDirty
   const previewConfig = useMemo(() => (params ? { ...params, kp_waypoints: wps } : null), [params, wps])
+  // saqlangan (hozir hisoblayotgan) usul; tanlov o'zgargan bo'lsa — saqlangach almashadi
+  const savedMethod: EquipmentMethod = cfg?.method ?? 'zone'
+  const methodPending = !!params && params.method !== savedMethod
   useUnsavedGuard(dirty)
 
   useHotkeys([
@@ -169,6 +175,7 @@ export function EquipmentPage() {
               cameraId={id}
               config={previewConfig}
               previewable={paramsDirty || wpDirty}
+              pendingMethod={methodPending ? { from: methodName(savedMethod), to: methodName(params!.method) } : null}
               stale={shapesDirty}
               hasWaypoints={kp && !!(wpDirty ? wps : cfg?.kp_waypoints)}
               onThreshold={(v) => set('motion_threshold', Math.round(v * 10) / 10)}
@@ -185,26 +192,44 @@ export function EquipmentPage() {
       <aside className="flex w-[360px] shrink-0 flex-col border-l">
         <div className="flex-1 space-y-4 overflow-y-auto p-4">
           {params && (
-            <section className="space-y-1.5">
-              <h2 className="text-sm font-semibold">Aniqlash usuli</h2>
-              <div className="grid grid-cols-2 gap-1 rounded-lg border p-1" role="radiogroup" aria-label="Aniqlash usuli">
-                {METHODS.map((m) => (
-                  <div key={m.value} className={cn('flex items-center gap-1 rounded-md pr-1.5', params.method === m.value ? 'bg-accent font-medium text-foreground' : 'text-muted-foreground hover:bg-accent/50')}>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={params.method === m.value}
-                      className="flex-1 py-1.5 pl-2 text-left text-sm"
-                      onClick={() => {
-                        setTool(null)
-                        set('method', m.value)
-                      }}
-                    >
-                      {glossary[m.term].term}
-                    </button>
-                    <HintIcon id={m.term} />
-                  </div>
-                ))}
+            <section className="space-y-2">
+              <h2 className="font-semibold">Hisoblash usuli</h2>
+              <p className="text-xs text-muted-foreground">Faqat bittasi yoqiladi: biri yoqilsa, ikkinchisining hisobi to'liq o'chadi (sozlamalari saqlanib qoladi).</p>
+              <div className="space-y-1.5">
+                {METHODS.map((m) => {
+                  const on = params.method === m.value
+                  const active = savedMethod === m.value
+                  return (
+                    <div key={m.value} className={cn('flex items-start gap-2.5 rounded-lg border p-2.5 transition-colors', on ? 'border-primary/60 bg-primary/5' : 'opacity-70')}>
+                      <Checkbox
+                        id={`method-${m.value}`}
+                        className="mt-0.5"
+                        checked={on}
+                        onCheckedChange={(v) => {
+                          if (v !== true || on) return // kamida bittasi doim yoqilgan
+                          setTool(null)
+                          set('method', m.value)
+                        }}
+                        title={on ? "Kamida bitta usul yoqilgan bo'lishi kerak — boshqasini yoqing" : undefined}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <Label htmlFor={`method-${m.value}`} className="cursor-pointer text-sm font-medium">
+                            {glossary[m.term].term}
+                          </Label>
+                          <HintIcon id={m.term} />
+                          <span className="ml-auto">
+                            {on && active && <Badge className="bg-success/15 text-success">Hisoblayapti</Badge>}
+                            {on && !active && <Badge className="bg-warning/15 text-warning">Saqlangach yoqiladi</Badge>}
+                            {!on && active && <Badge className="bg-danger/15 text-danger">Saqlangach o'chadi</Badge>}
+                            {!on && !active && <Badge variant="outline" className="text-muted-foreground">O'chirilgan</Badge>}
+                          </span>
+                        </div>
+                        <p className="text-xs text-muted-foreground">{m.desc}</p>
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             </section>
           )}
