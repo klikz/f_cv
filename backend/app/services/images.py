@@ -118,3 +118,39 @@ def mask_outside_roi(img: np.ndarray, roi: list | None, box: tuple[int, int, int
     cv2.fillPoly(mask, [np.round(pts).astype(np.int32)], 255)
     img[mask == 0] = ROI_FILL
     return img
+
+
+def crop_to_roi(frame: np.ndarray, roi: list | None) -> tuple[np.ndarray, list[float] | None]:
+    """Kadrni ROI to'rtburchagi bo'yicha kesadi, poligon tashqarisini bo'yaydi.
+
+    Qaytaradi: (rasm, crop) — crop asl kadrga nisbatan [x1, y1, x2, y2] 0–1; kesilmagan bo'lsa None.
+    """
+    if not roi:
+        return frame, None
+    fh, fw = frame.shape[:2]
+    x1, y1, x2, y2 = roi_crop_box(roi, fw, fh)
+    crop = None
+    if (x1, y1, x2, y2) != (0, 0, fw, fh):
+        frame = frame[y1:y2, x1:x2].copy()
+        crop = [x1 / fw, y1 / fh, x2 / fw, y2 / fh]
+    else:
+        frame = frame.copy()
+    mask_outside_roi(frame, roi, (x1, y1, x2, y2), fw, fh)
+    return frame, crop
+
+
+def bbox_to_crop(bbox: list[float], crop: list[float] | None, min_visible: float = 0.3) -> list[float] | None:
+    """Butun kadrga nisbatan 0–1 ramka → kesimga nisbatan 0–1 (qirqilgan).
+
+    Kesim bilan kesishmasa yoki ko'rinadigan qismi `min_visible` dan kam bo'lsa — None (prepare.py bilan bir xil).
+    """
+    if crop is None:
+        return list(bbox)
+    cx1, cy1, cx2, cy2 = crop
+    bx1, by1, bx2, by2 = bbox
+    ix1, iy1, ix2, iy2 = max(bx1, cx1), max(by1, cy1), min(bx2, cx2), min(by2, cy2)
+    area = max(1e-9, (bx2 - bx1) * (by2 - by1))
+    if ix2 <= ix1 or iy2 <= iy1 or (ix2 - ix1) * (iy2 - iy1) / area < min_visible:
+        return None
+    cw, ch = cx2 - cx1, cy2 - cy1
+    return [(ix1 - cx1) / cw, (iy1 - cy1) / ch, (ix2 - cx1) / cw, (iy2 - cy1) / ch]

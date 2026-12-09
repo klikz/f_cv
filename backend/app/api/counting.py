@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, func, select
 
+from app.api.dataset import camera_roi
 from app.api.deps import RedisDep, SessionDep, not_found
 from app.core import keys
 from app.core.config import get_settings
@@ -19,7 +20,7 @@ from app.models.catalog import Annotation, DatasetImage, ModelVersion, Product
 from app.models.counting import CountEvent, CountingConfigProduct, ManualCount
 from app.models.tasks import CameraTask, CountingConfig
 from app.services import bus
-from app.services.images import abs_path, dhash
+from app.services.images import abs_path, bbox_to_crop, crop_to_roi, dhash, images_root, save_jpeg, task_dir
 from app.services.render import render_snapshot
 
 router = APIRouter(tags=["counting"])
@@ -358,21 +359,47 @@ async def event_to_dataset(event_id: int, session: SessionDep) -> dict:
     img = cv2.imread(str(abs_path(e.snapshot_path)))
     if img is None:
         raise not_found("Snapshot fayli topilmadi")
+    # faqat ROI ichi datasetga: tashqaridagi belgilanmagan mahsulotlar train'ni buzmasin
+    roi = await camera_roi(session, e.camera_id) if e.camera_id else None
+    frame, crop = crop_to_roi(img, roi)
+    phash = dhash(frame)
+    exists = (
+        (
+            await session.execute(
+                select(DatasetImage.id).where(
+                    DatasetImage.source == "count",
+                    DatasetImage.camera_id == e.camera_id,
+                    DatasetImage.phash == phash,
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if exists:
+        return {"image_id": exists, "created": False}
+    if roi:  # asl snapshot jurnal uchun o'zgarmaydi — kesim alohida faylga
+        rel = save_jpeg(frame, task_dir(await images_root(session), e.camera_id, "counting") / "dataset")
+    else:
+        rel = e.snapshot_path
     cam = await session.get(Camera, e.camera_id) if e.camera_id else None
     di = DatasetImage(
         camera_id=e.camera_id,
+        product_id=e.product_id,
+        crop=crop,
         stream=cam.analysis_stream if cam else "main",
-        file_path=e.snapshot_path,
-        width=img.shape[1],
-        height=img.shape[0],
+        file_path=rel,
+        width=frame.shape[1],
+        height=frame.shape[0],
         source="count",
         status="confirmed",
-        phash=dhash(img),
+        phash=phash,
     )
     session.add(di)
     await session.flush()
-    if e.bbox:
-        session.add(Annotation(image_id=di.id, product_id=e.product_id, bbox=e.bbox, status="confirmed"))
+    bbox = bbox_to_crop(e.bbox, crop) if e.bbox else None
+    if bbox:
+        session.add(Annotation(image_id=di.id, product_id=e.product_id, bbox=bbox, status="confirmed"))
     await session.commit()
     return {"image_id": di.id, "created": True}
 
