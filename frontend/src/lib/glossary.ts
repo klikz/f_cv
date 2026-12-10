@@ -59,6 +59,34 @@ export const glossary = {
     term: 'Nuqta kuzatuvi',
     hint: "Ish vaqtini aniqlash usuli: uskunaning bitta nuqtasi (porshen, richag, robot qo'li) kuzatiladi. Nuqta etalon harakat pozitsiyalaridan (A → B → … → A) ketma-ket o'tsa — 1 sikl. Holat faqat sikllardan aniqlanadi.",
   },
+  methodV2: {
+    term: 'V2',
+    hint: "Ish vaqtini aniqlash usuli (cv_grok mantig'i): harakat zonasidagi impulslar yoki o'rgatilgan sikl shakli, ixtiyoriy lampa va nazorat zonasi, zonada odam bo'lsa harakat hisobga olinmaydi. Sikl to'xtasa — kutish taymeri (idle) o'tgach butun pauza orqaga sanab to'xtash hisoblanadi; qisqa pauza ish vaqtiga kiradi.",
+  },
+  v2Idle: {
+    term: "To'xtash taymeri",
+    hint: "Oxirgi sikl dalilidan keyin shuncha vaqt yangi sikl bo'lmasa — uskuna to'xtagan deb tasdiqlanadi va to'xtash pauza boshidan hisoblanadi. Undan qisqa pauza ish vaqtiga kiradi. Sikl vaqtining kamida 2 baravari.",
+  },
+  v2Resume: {
+    term: 'Qayta ishga tushish sikllari',
+    hint: "To'xtagan uskuna \"ishlayapti\" deb hisoblanishi uchun ketma-ket kerakli sikllar soni (tasodifiy bitta harakat — ish emas).",
+  },
+  v2Reference: {
+    term: 'Nazorat (reference) zonasi',
+    hint: "Uskuna yonidagi qimirlamaydigan joy. U yerda keskin o'zgarish — yorug'lik almashgan (uskuna emas): shu payt \"noma'lum\" hisoblanadi.",
+  },
+  v2Lamp: {
+    term: 'Lampa zonasi',
+    hint: "Uskunaning ish lampasi atrofidagi kichik hudud. Lampa (blinking ham) yonib tursa — ishlayapti.",
+  },
+  v2Veto: {
+    term: 'Odam vetosi',
+    hint: "Harakat zonasining ≥10% ini odam to'sib tursa, harakat hisobga olinmaydi; 10 s dan oshsa — \"noma'lum\". COCO odam modeli inference-server orqali.",
+  },
+  v2Template: {
+    term: "O'rgatilgan sikl shakli",
+    hint: "Operator 10–20 siklni belgilaydi; harakat shakli shablon bo'ladi va faqat shunga o'xshash harakat sikl sanaladi (qo'l yoki titrash emas). 3 tagacha variant.",
+  },
   kpPoint: {
     term: 'Kuzatiladigan nuqta',
     hint: "Uskunaning harakatlanuvchi, teksturali (chegarasi, belgisi aniq) qismi. Tayanch kadrda tanlanadi va har kadrda shu ko'rinish qidiriladi.",

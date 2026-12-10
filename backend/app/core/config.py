@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     timezone: str = "Asia/Tashkent"
 
+    # V2 usuli odam vetosi: COCO modeli (data_dir ga nisbatan), inference-server orqali
+    person_model: str = "models/base/yolo26n.pt"
+
     heartbeat_interval_sec: float = Field(default=2.0, gt=0)
     heartbeat_ttl_sec: int = Field(default=10, gt=0)
 

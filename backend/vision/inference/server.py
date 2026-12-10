@@ -188,6 +188,8 @@ class InferenceServer:
             for b in range(0, len(idxs), MAX_BATCH):
                 chunk = idxs[b : b + MAX_BATCH]
                 conf = min(fresh[i].get("conf", 0.25) for i in chunk)
+                # ixtiyoriy sinflar filtri (masalan V2 odam vetosi: COCO "person" = 0)
+                classes = fresh[chunk[0]].get("classes")
                 try:
                     outs = model.predict(
                         [crops[i][0] for i in chunk],
@@ -196,6 +198,7 @@ class InferenceServer:
                         verbose=False,
                         device=0,
                         half=True,
+                        classes=classes,
                     )
                 except Exception as e:
                     log.exception("inference xatosi (%s)", eng)

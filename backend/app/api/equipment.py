@@ -22,6 +22,7 @@ from app.services import bus
 from app.services.images import abs_path, images_root, task_dir, to_stored
 from app.services.snapshot import grab_live_frame
 from vision.motion.keypoint import extract_waypoints
+from vision.motion.runtime_v2 import replay_v2
 from vision.motion.signal import EngineParams, calibrate, replay, suggest_cycle
 
 router = APIRouter(prefix="/cameras/{camera_id}/equipment", tags=["equipment"])
@@ -32,6 +33,15 @@ def _is_kp(f: dict) -> bool:
     return "c" in f
 
 
+def _is_v2(f: dict) -> bool:
+    """V2 yozuvida doim `v` bor."""
+    return "v" in f
+
+
+def _rec_method(f: dict) -> str:
+    return "keypoint" if _is_kp(f) else "v2" if _is_v2(f) else "zone"
+
+
 async def _method(session, camera_id: int) -> str:
     cfg = await session.get(EquipmentConfig, camera_id)
     return cfg.method if cfg is not None else "zone"
@@ -40,7 +50,7 @@ async def _method(session, camera_id: int) -> str:
 def _need_method(method: str, want: str) -> None:
     """Faqat bitta usul faol: boshqa usulning amali rad etiladi (uning signali ham hisobga olinmaydi)."""
     if method != want:
-        name = {"zone": "Zona harakati", "keypoint": "Nuqta kuzatuvi"}[want]
+        name = {"zone": "Zona harakati", "keypoint": "Nuqta kuzatuvi", "v2": "V2"}[want]
         raise HTTPException(409, f'Bu amal faqat "{name}" usuli yoqilgan (saqlangan) bo\'lsa ishlaydi')
 
 
@@ -55,14 +65,17 @@ async def signal(
     """Jonli signal (Redis'dan) — faqat faol (saqlangan) usul yozuvlari.
 
     Nuqta: t, harakat %, tayanchdan farq %, holat, [x, y] — nuqta kuzatuvida (yo'qolsa null). Nuqta kuzatuvida
-    "harakat %" — A dan masofa (etalon bo'lsa yo'l uzunligining %i).
+    "harakat %" — A dan masofa (etalon bo'lsa yo'l uzunligining %i). V2 da: t, harakat %, 0, holat, lampa bali,
+    nazorat zonasi bali (0–1 yoki null), odam (0/1).
     """
-    kp = await _method(session, camera_id) == "keypoint"
+    method = await _method(session, camera_id)
+    kp = method == "keypoint"
+    v2 = method == "v2"
     since = int((time.time() - seconds) * 1000)
     rows = [
         (i, f)
         for i, f in await redis.xrange(keys.motion_signal(camera_id), min=f"{since}-0", max="+")
-        if _is_kp(f) == kp
+        if _rec_method(f) == method
     ]
     step = max(1, len(rows) // max_points)
     pts = []
@@ -70,6 +83,12 @@ async def signal(
         p = [float(f["t"]), float(f["m"]), float(f.get("h", 0)), f.get("s", "u")]
         if kp:
             p += [float(f["x"]), float(f["y"])] if "x" in f else [None, None]
+        elif v2:
+            p += [
+                float(f["l"]) if "l" in f else None,
+                float(f["r"]) if "r" in f else None,
+                1 if f.get("p") == "1" else 0,
+            ]
         pts.append(p)
     return {"points": pts}
 
@@ -153,7 +172,7 @@ async def _signal_arrays(redis, camera_id: int, t0: float, t1: float | None = No
     rows = await redis.xrange(
         keys.motion_signal(camera_id), min=f"{int(t0 * 1000)}-0", max=f"{int(t1 * 1000) + 1}" if t1 else "+"
     )
-    rows = [(i, f) for i, f in rows if not _is_kp(f)]
+    rows = [(i, f) for i, f in rows if _rec_method(f) == "zone"]
     t = np.array([float(f["t"]) for _, f in rows])
     m = np.array([float(f["m"]) for _, f in rows])
     hd = np.array([float(f.get("h", 0)) for _, f in rows])
@@ -257,12 +276,48 @@ async def keypoint_teach(camera_id: int, data: TeachIn, redis: RedisDep, session
 class PreviewIn(BaseModel):
     params: EquipmentParamsIO
     seconds: int = Field(300, ge=30, le=10800)
+    roi_polygon: list[tuple[float, float]] | None = None  # V2: saqlanmagan harakat zonasi (taxminiy sinov)
+
+
+async def _v2_rows(redis, camera_id: int, t0: float, t1: float | None = None) -> list[tuple]:
+    """V2 signali: (t, 17 xususiyat yoki None, lampa, nazorat zonasi, odam)."""
+    rows = await redis.xrange(
+        keys.motion_signal(camera_id), min=f"{int(t0 * 1000)}-0", max=f"{int(t1 * 1000) + 1}" if t1 else "+"
+    )
+    out = []
+    for _, f in rows:
+        if not _is_v2(f):
+            continue
+        feats = [float(x) for x in f["f"].split(",")] if f.get("f") else None
+        out.append(
+            (
+                float(f["t"]),
+                feats,
+                float(f["l"]) if "l" in f else None,
+                float(f["r"]) if "r" in f else None,
+                f.get("p") == "1",
+            )
+        )
+    return out
 
 
 @router.post("/preview")
 async def preview(camera_id: int, data: PreviewIn, session: SessionDep, redis: RedisDep) -> dict:
     """Saqlanmagan sozlamani oxirgi `seconds` signalida sinash — jonli vazifa bilan bir xil mantiq (replay)."""
     params = EngineParams.of(data.params)
+    if params.method == "v2":
+        cfg = await session.get(EquipmentConfig, camera_id)
+        params.roi_polygon = cfg.roi_polygon if cfg else None
+        if data.roi_polygon is not None:
+            params.roi_polygon = [list(p) for p in data.roi_polygon]
+        v2 = dict(params.v2 or {})
+        if "cycle_models" not in v2 and cfg and cfg.v2:
+            v2["cycle_models"] = cfg.v2.get("cycle_models") or []
+        params.v2 = v2
+        rows = await _v2_rows(redis, camera_id, time.time() - data.seconds)
+        if not rows:
+            return {"intervals": [], "cycles": [], "summary": None}
+        return replay_v2(rows, params)
     if params.method == "keypoint":
         t, x, y, aspect = await _track_arrays(redis, camera_id, time.time() - data.seconds)
         if len(t) == 0:

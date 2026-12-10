@@ -48,15 +48,66 @@ export type EquipmentConfig = {
   max_pause_sec: number | null
   home_reference: string | null
   signal_version: number
-  /** Ish vaqtini aniqlash usuli: zone — "Zona harakati", keypoint — "Nuqta kuzatuvi" */
+  /** Ish vaqtini aniqlash usuli: zone — "Zona harakati", keypoint — "Nuqta kuzatuvi", v2 — "V2" (cv_grok mantig'i) */
   method: EquipmentMethod
   kp_point: Point | null
   kp_patch: number
   kp_waypoints: Point[] | null
   kp_tolerance_pct: number
+  /** V2 sozlamalari (harakat zonasi — roi_polygon) */
+  v2: V2Config | null
 }
 
-export type EquipmentMethod = 'zone' | 'keypoint'
+export type EquipmentMethod = 'zone' | 'keypoint' | 'v2'
+
+export type V2SignalMode = 'motion' | 'light' | 'both'
+export type V2CountMode = 'pulse' | 'template'
+export type V2LightColor = 'green' | 'yellow' | 'red' | 'any'
+/** O'rgatilgan sikl shabloni (shablon qatorlari ro'yxatda kerak emas) */
+export type V2CycleModel = {
+  match_threshold: number
+  duration_p10: number
+  duration_median: number
+  duration_p90: number
+  samples: number
+  recall: number
+  false_cycles?: number
+  min_motion?: number
+  roi_hash: string
+  trained_at: string
+}
+/** V2 (cv_grok runtime): ulushlar 0–1, vaqtlar soniyada */
+export type V2Config = {
+  signal_mode: V2SignalMode
+  light_roi: Point[] | null
+  reference_roi: Point[] | null
+  light_color: V2LightColor
+  cycle_seconds: number
+  motion_threshold: number
+  light_threshold: number
+  resume_cycles: number
+  pulses_per_cycle: number
+  idle_timeout_seconds: number
+  person_veto: boolean
+  count_mode: V2CountMode
+  /** Saqlashda yuborilmaydi — server o'zidagini saqlaydi (o'rgatish alohida qo'llanadi) */
+  cycle_models?: V2CycleModel[]
+}
+
+export const V2_DEFAULTS: V2Config = {
+  signal_mode: 'motion',
+  light_roi: null,
+  reference_roi: null,
+  light_color: 'green',
+  cycle_seconds: 8,
+  motion_threshold: 0.02,
+  light_threshold: 0.3,
+  resume_cycles: 2,
+  pulses_per_cycle: 1,
+  idle_timeout_seconds: 120,
+  person_veto: true,
+  count_mode: 'pulse',
+}
 
 /** Hisobga ta'sir qiluvchi parametrlar (sinov/preview ham shu bilan). Shakllar (ROI, nuqta, pozitsiyalar) — alohida. */
 export type EquipmentParams = Omit<EquipmentConfig, 'stream' | 'roi_polygon' | 'control_zone' | 'exclude_zones' | 'home_reference' | 'signal_version' | 'kp_point' | 'kp_waypoints'>

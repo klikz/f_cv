@@ -15,6 +15,7 @@ from app.api.cameras import router as cameras_router
 from app.api.counting import router as counting_router
 from app.api.dataset import router as dataset_router
 from app.api.equipment import router as equipment_router
+from app.api.equipment_v2_teach import router as equipment_v2_teach_router
 from app.api.health import router as health_router
 from app.api.onvif import router as onvif_router
 from app.api.products import router as products_router
@@ -62,6 +63,7 @@ def create_app() -> FastAPI:
     app.include_router(training_router, prefix="/api")
     app.include_router(counting_router, prefix="/api")
     app.include_router(equipment_router, prefix="/api")
+    app.include_router(equipment_v2_teach_router, prefix="/api")
     app.include_router(telegram_router, prefix="/api")
     app.include_router(shifts_router, prefix="/api")
     app.include_router(reports_router, prefix="/api")

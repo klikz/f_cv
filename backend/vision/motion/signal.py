@@ -392,7 +392,9 @@ class EngineParams:
     reference_cycle_sec: float | None = None
     auto_reference: bool = True
     micro_stop_factor: float = 1.5
-    method: str = "zone"  # zone — zona harakati | keypoint — nuqta kuzatuvi
+    method: str = "zone"  # zone — zona harakati | keypoint — nuqta kuzatuvi | v2 — cv_grok runtime mantig'i
+    roi_polygon: list | None = None  # V2: harakat zonasi
+    v2: dict | None = None  # V2 sozlamalari (`runtime_v2.validate_runtime_config`)
     kp_waypoints: list | None = None
     kp_tolerance_pct: float = 15.0
 

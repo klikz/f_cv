@@ -196,8 +196,18 @@ function LiveStats({ live }: { live?: CameraLive }) {
         <div className="grid grid-cols-2 gap-2">
           <Stat
             label="Holat"
-            value={e.state === 'running' ? 'Ishlayapti' : e.state === 'stopped' ? "To'xtagan" : "Noma'lum"}
-            tone={e.state === 'running' ? 'text-success' : e.state === 'stopped' ? 'text-danger' : 'text-neutral'}
+            value={
+              e.v2?.clock_state === 'idle_pending' ? (
+                <span className="text-base">Sikl yo'q{e.v2.idle_remaining_sec != null ? ` · ${Math.ceil(e.v2.idle_remaining_sec)} s` : ''}</span>
+              ) : e.state === 'running' ? (
+                'Ishlayapti'
+              ) : e.state === 'stopped' ? (
+                "To'xtagan"
+              ) : (
+                "Noma'lum"
+              )
+            }
+            tone={e.v2?.clock_state === 'idle_pending' ? 'text-warning' : e.state === 'running' ? 'text-success' : e.state === 'stopped' ? 'text-danger' : 'text-neutral'}
           />
           <Stat label="Ish vaqti %" value={fmtPct(e.utilization_pct)} />
           <Stat label="Ishladi" value={fmtDuration(e.run_seconds)} />

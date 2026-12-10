@@ -17,7 +17,7 @@ import { Switch } from '@/components/ui/switch'
 import { useCamera } from '@/hooks/use-cameras'
 import { useDocumentTitle } from '@/hooks/use-document-title'
 import { useHotkeys } from '@/hooks/use-hotkeys'
-import { useEquipmentConfig, useSaveConfig, useTasks, type EquipmentConfig, type EquipmentMethod, type EquipmentParams } from '@/hooks/use-tasks'
+import { useEquipmentConfig, useSaveConfig, useTasks, V2_DEFAULTS, type EquipmentConfig, type EquipmentMethod, type EquipmentParams, type V2Config } from '@/hooks/use-tasks'
 import { useUnsavedGuard } from '@/hooks/use-unsaved-guard'
 import { glossary } from '@/lib/glossary'
 import { notify } from '@/lib/notify'
@@ -26,12 +26,21 @@ import { cn } from '@/lib/utils'
 import { EditorToolbar } from './editor-toolbar'
 import { applyCalibration } from './equipment-calibration'
 import { AutoDetect, EquipmentSignal, HomeReference } from './equipment-extras'
+import { v2Of } from '@/lib/v2-calibrate'
+import { V2Settings, V2Signal } from './equipment-v2'
 
 type Params = EquipmentParams
 const MAX_EXCLUDE = 6
 
 function toShapes(c: EquipmentConfig): ShapeMap {
-  const m: ShapeMap = { roi: c.roi_polygon, control: c.control_zone, kp: c.kp_point ? [c.kp_point] : null, wp: c.kp_waypoints }
+  const m: ShapeMap = {
+    roi: c.roi_polygon,
+    control: c.control_zone,
+    kp: c.kp_point ? [c.kp_point] : null,
+    wp: c.kp_waypoints,
+    v2light: c.v2?.light_roi ?? null,
+    v2ref: c.v2?.reference_roi ?? null,
+  }
   c.exclude_zones.forEach((z, i) => (m[`exclude${i}`] = z))
   return m
 }
@@ -44,11 +53,20 @@ function strokeOf(wps: Point[], aspect: number) {
   return best
 }
 
-const METHODS: { value: EquipmentMethod; term: 'methodZone' | 'methodKeypoint'; desc: string }[] = [
+const METHOD_TERM = { zone: 'methodZone', keypoint: 'methodKeypoint', v2: 'methodV2' } as const
+const METHODS: { value: EquipmentMethod; term: (typeof METHOD_TERM)[EquipmentMethod]; desc: string }[] = [
   { value: 'zone', term: 'methodZone', desc: "ROI ichidagi harakat foizi bo'yicha holat va sikl" },
   { value: 'keypoint', term: 'methodKeypoint', desc: "Bitta nuqtaning etalon pozitsiyalar bo'yicha harakati" },
+  { value: 'v2', term: 'methodV2', desc: "Harakat impulslari / o'rgatilgan sikl shakli, lampa, to'xtash taymeri (cv_grok mantig'i)" },
 ]
-const methodName = (m: EquipmentMethod) => glossary[m === 'zone' ? 'methodZone' : 'methodKeypoint'].term
+const methodName = (m: EquipmentMethod) => glossary[METHOD_TERM[m]].term
+
+/** V2 sozlamalari parametr sifatida: zonalar (shakllar) va o'rgatilgan shablonlar (server saqlaydi) chiqariladi. */
+function v2Params(v: V2Config | null): V2Config {
+  const { light_roi: _l, reference_roi: _r, cycle_models: _m, ...rest } = { ...V2_DEFAULTS, ...(v ?? {}) }
+  void [_l, _r, _m]
+  return { ...rest, light_roi: null, reference_roi: null }
+}
 
 export function EquipmentPage() {
   const id = Number(useParams().id)
@@ -57,11 +75,11 @@ export function EquipmentPage() {
   const { data: cfg, isLoading, error, refetch } = useEquipmentConfig(id)
   const { data: tasks } = useTasks(id)
   const save = useSaveConfig<EquipmentConfig>(id, 'equipment')
-  const { hub } = useCameraFeed(id, 'analysis')
+  const { hub, states } = useCameraFeed(id, 'analysis')
   const [tool, setTool] = useState<string | null>(null)
   const [params, setParams] = useState<Params | null>(null)
   const [initialParams, setInitialParams] = useState<Params | null>(null)
-  const hist = useShapeHistory({ roi: null, control: null, kp: null, wp: null })
+  const hist = useShapeHistory({ roi: null, control: null, kp: null, wp: null, v2light: null, v2ref: null })
   const [initialShapes, setInitialShapes] = useState<ShapeMap>({})
 
   useEffect(() => {
@@ -71,13 +89,15 @@ export function EquipmentPage() {
     const sh = toShapes(cfg)
     hist.reset(sh)
     setInitialShapes(sh)
-    setParams(rest)
-    setInitialParams(rest)
+    const p = { ...rest, v2: v2Params(cfg.v2) }
+    setParams(p)
+    setInitialParams(p)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cfg])
 
   const pal = overlayPalette()
   const kp = params?.method === 'keypoint'
+  const isV2 = params?.method === 'v2'
   const excludeKeys = Object.keys(hist.shapes).filter((k) => k.startsWith('exclude') && hist.shapes[k])
   const size = tasks ? tasks.stream_sizes[tasks.analysis_stream] : null
   const aspect = size ? size[0] / size[1] : 16 / 9
@@ -85,6 +105,12 @@ export function EquipmentPage() {
   const tol = params?.kp_tolerance_pct ?? 15
   const radius = wps ? (tol / 100) * strokeOf(wps, aspect) : null
   const defs: Record<string, ShapeDef> = useMemo(() => {
+    if (isV2)
+      return {
+        roi: { kind: 'polygon', color: pal.success, label: 'Harakat zonasi', fillAlpha: 0.08 },
+        v2ref: { kind: 'polygon', color: pal.neutral, label: 'Nazorat', dash: [4, 4], fillAlpha: 0.05 },
+        v2light: { kind: 'polygon', color: pal.warning, label: 'Lampa', fillAlpha: 0.12 },
+      }
     if (kp)
       return {
         roi: { kind: 'polygon', color: pal.success, label: 'Qidiruv hududi', dash: [6, 4], fillAlpha: 0.04 },
@@ -97,7 +123,7 @@ export function EquipmentPage() {
     }
     for (let i = 0; i < MAX_EXCLUDE; i++) d[`exclude${i}`] = { kind: 'polygon', color: pal.neutral, label: `Istisno ${i + 1}`, dash: [2, 3], fillAlpha: 0.25 }
     return d
-  }, [pal.success, pal.roi, pal.neutral, pal.warning, kp, radius])
+  }, [pal.success, pal.roi, pal.neutral, pal.warning, kp, isV2, radius])
 
   // etalon pozitsiyalari — shakl sifatida tahrirlanadi, lekin hisob parametri (sinovda darhol ko'rinadi)
   const { wp: _wp, ...geomShapes } = hist.shapes
@@ -107,7 +133,13 @@ export function EquipmentPage() {
   const wpDirty = JSON.stringify(hist.shapes.wp ?? null) !== JSON.stringify(initialShapes.wp ?? null)
   const paramsDirty = JSON.stringify(params) !== JSON.stringify(initialParams)
   const dirty = shapesDirty || paramsDirty || wpDirty
-  const previewConfig = useMemo(() => (params ? { ...params, kp_waypoints: wps } : null), [params, wps])
+  const v2light = hist.shapes.v2light?.length ? hist.shapes.v2light : null
+  const v2ref = hist.shapes.v2ref?.length ? hist.shapes.v2ref : null
+  const withV2Zones = (p: Params): Params => (p.v2 ? { ...p, v2: { ...p.v2, light_roi: v2light, reference_roi: v2ref } } : p)
+  const previewConfig = useMemo(
+    () => (params ? { ...params, kp_waypoints: wps, v2: params.v2 ? { ...params.v2, light_roi: v2light, reference_roi: v2ref } : params.v2 } : null),
+    [params, wps, v2light, v2ref],
+  )
   // saqlangan (hozir hisoblayotgan) usul; tanlov o'zgargan bo'lsa — saqlangach almashadi
   const savedMethod: EquipmentMethod = cfg?.method ?? 'zone'
   const methodPending = !!params && params.method !== savedMethod
@@ -129,7 +161,7 @@ export function EquipmentPage() {
       .filter((z): z is Point[] => !!z && z.length >= 3)
     try {
       await save.mutateAsync({
-        ...params,
+        ...withV2Zones(params),
         stream: tasks?.analysis_stream ?? 'main',
         roi_polygon: sh.roi?.length ? sh.roi : null,
         control_zone: sh.control?.length ? sh.control : null,
@@ -156,7 +188,10 @@ export function EquipmentPage() {
   if (error) return <ErrorState error={error} onRetry={() => refetch()} />
   const roiOk = (hist.shapes.roi?.length ?? 0) >= 3
   const kpOk = !!hist.shapes.kp?.length
-  const canSave = kp ? kpOk : roiOk
+  const v2 = params?.v2 ? v2Of(params) : null
+  const v2Ok = !!v2 && (v2.signal_mode === 'light' || roiOk) && (v2.signal_mode === 'motion' || !!v2light) && v2.idle_timeout_seconds >= v2.cycle_seconds * 2
+  const canSave = isV2 ? v2Ok : kp ? kpOk : roiOk
+  const setV2 = (patch: Partial<V2Config>) => setParams((p) => (p ? { ...p, v2: { ...(p.v2 ?? V2_DEFAULTS), ...patch } } : p))
   const toolHint = !tool ? undefined : tool === 'kp' ? 'Uskunaning harakatlanuvchi, teksturali nuqtasini bosing' : tool === 'wp' ? "Pozitsiyalarni harakat tartibida bosing (A — boshlang'ich); tugatish — A nuqta yoki Enter" : 'Poligon nuqtalarini bosing; yopish — birinchi nuqta yoki Enter'
 
   return (
@@ -170,7 +205,18 @@ export function EquipmentPage() {
           )}
         </div>
         <div className="h-64 shrink-0 border-t p-2">
-          {previewConfig && (
+          {previewConfig && isV2 && (
+            <V2Signal
+              cameraId={id}
+              config={previewConfig}
+              roi={hist.shapes.roi?.length ? hist.shapes.roi : null}
+              previewable={paramsDirty}
+              stale={shapesDirty}
+              pendingMethod={methodPending ? { from: methodName(savedMethod), to: methodName(params!.method) } : null}
+              onPatch={setV2}
+            />
+          )}
+          {previewConfig && !isV2 && (
             <EquipmentSignal
               cameraId={id}
               config={previewConfig}
@@ -194,7 +240,7 @@ export function EquipmentPage() {
           {params && (
             <section className="space-y-2">
               <h2 className="font-semibold">Hisoblash usuli</h2>
-              <p className="text-xs text-muted-foreground">Faqat bittasi yoqiladi: biri yoqilsa, ikkinchisining hisobi to'liq o'chadi (sozlamalari saqlanib qoladi).</p>
+              <p className="text-xs text-muted-foreground">Faqat bittasi yoqiladi: biri yoqilsa, boshqalarining hisobi to'liq o'chadi (sozlamalari saqlanib qoladi).</p>
               <div className="space-y-1.5">
                 {METHODS.map((m) => {
                   const on = params.method === m.value
@@ -233,7 +279,19 @@ export function EquipmentPage() {
               </div>
             </section>
           )}
-          {kp && params ? (
+          {isV2 && params && v2 ? (
+            <V2Settings
+              cameraId={id}
+              v2={v2}
+              setV2={setV2}
+              shapes={{ roi: roiOk, light: !!v2light, ref: !!v2ref }}
+              onTool={setTool}
+              onClear={(k) => hist.change({ ...hist.shapes, [k]: null }, true)}
+              models={cfg?.v2?.cycle_models ?? []}
+              live={states[id]?.live?.equipment?.v2}
+              dirty={dirty}
+            />
+          ) : kp && params ? (
             <KeypointSettings
               cameraId={id}
               params={params}
@@ -403,7 +461,7 @@ export function EquipmentPage() {
           <Button variant="ghost" size="sm" asChild>
             <Link to={`/cameras/${id}`}>Bekor qilish</Link>
           </Button>
-          <Button size="sm" onClick={() => void doSave()} disabled={save.isPending || !dirty || !canSave} title={canSave ? undefined : kp ? 'Avval kuzatiladigan nuqtani tanlang' : 'Avval ROI hududini chizing'}>
+          <Button size="sm" onClick={() => void doSave()} disabled={save.isPending || !dirty || !canSave} title={canSave ? undefined : isV2 ? "Kerakli zonalarni chizing va to'xtash taymerini tekshiring" : kp ? 'Avval kuzatiladigan nuqtani tanlang' : 'Avval ROI hududini chizing'}>
             {save.isPending ? <Loader2 className="animate-spin" /> : <Save />} Saqlash
           </Button>
         </div>

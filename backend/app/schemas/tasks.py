@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -89,8 +89,11 @@ class EquipmentParamsIO(BaseModel):
     reference_cycle_sec: float | None = Field(None, ge=0.1, le=3600)
     auto_reference: bool = True
     micro_stop_factor: float = Field(1.5, ge=1.05, le=10)
-    # usul: zone — "Zona harakati", keypoint — "Nuqta kuzatuvi"
-    method: Literal["zone", "keypoint"] = "zone"
+    # usul: zone — "Zona harakati", keypoint — "Nuqta kuzatuvi", v2 — "V2" (cv_grok runtime mantig'i)
+    method: Literal["zone", "keypoint", "v2"] = "zone"
+    # V2 sozlamalari (`vision.motion.runtime_v2.validate_runtime_config`; harakat zonasi — roi_polygon).
+    # Saqlashda `cycle_models` berilmasa — bazadagisi saqlanadi (o'rgatish natijasi alohida qo'llanadi).
+    v2: dict[str, Any] | None = None
     kp_waypoints: list[Point] | None = None  # etalon pozitsiyalar: A (boshlang'ich), B, …
     kp_tolerance_pct: float = Field(15.0, ge=1, le=50)  # bardosh: yo'l uzunligining %i
 

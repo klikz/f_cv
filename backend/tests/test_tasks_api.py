@@ -1,3 +1,6 @@
+import pytest
+
+
 async def _cam(client, sub=True):
     body = {"name": "K", "main_rtsp_url": "rtsp://h/main"}
     if sub:
@@ -260,3 +263,136 @@ async def test_equipment_methods_exclusive(client, redis):
     # bir xil usulda qayta saqlash signalni o'chirmaydi
     await client.put(f"/api/cameras/{cid}/equipment", json={"method": "keypoint", "kp_point": [0.5, 0.4]})
     assert await redis.xlen(keys.motion_signal(cid)) == 2
+
+
+async def test_equipment_v2_config_signal_preview_teach(client, redis):
+    """V2 usuli: sozlama tekshiruvi (cv_grok qoidalari), signal, saqlangan signalda sinov, o'rgatish oqimi."""
+    import json
+    import time
+
+    import numpy as np
+
+    from app.core import keys
+
+    cid = await _cam(client, sub=False)
+    roi = [[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]]
+    # harakat zonasi majburiy; idle_timeout >= 2 × sikl
+    r = await client.put(f"/api/cameras/{cid}/equipment", json={"method": "v2"})
+    assert r.status_code == 422 and "Harakat zonasi" in r.text
+    bad = {"method": "v2", "roi_polygon": roi, "v2": {"cycle_seconds": 30, "idle_timeout_seconds": 40}}
+    assert (await client.put(f"/api/cameras/{cid}/equipment", json=bad)).status_code == 422
+    v2 = {"cycle_seconds": 4, "idle_timeout_seconds": 20, "person_veto": False}
+    r = await client.put(f"/api/cameras/{cid}/equipment", json={"method": "v2", "roi_polygon": roi, "v2": v2})
+    assert r.status_code == 200, r.text
+    e = r.json()
+    assert e["method"] == "v2" and e["v2"]["signal_mode"] == "motion" and e["v2"]["motion_threshold"] == 0.02
+    t = (await client.get(f"/api/cameras/{cid}/tasks")).json()["tasks"]["equipment"]
+    assert t["issues"] == [], t
+
+    # boshqa usul amallari — 409; V2 signal yozuvlari: 17 xususiyat
+    assert (await client.post(f"/api/cameras/{cid}/equipment/autodetect")).status_code == 409
+    t0 = time.time() - 125
+    for i in range(600):  # 5 Hz, 120 s: 4 s sikl (2 s harakat), 60–90 s oralig'ida tinch
+        ts = t0 + i * 0.2
+        moving = (i % 20) in (0, 10) and not (300 <= i < 450)
+        f = [0.0] * 17
+        if moving:
+            f[0], f[6] = 0.05, 0.3
+        rec = {"t": f"{ts:.2f}", "m": f"{f[0] * 100:.2f}", "s": "u", "v": "2", "p": "0", "f": ",".join(map(str, f))}
+        await redis.xadd(keys.motion_signal(cid), rec, id=f"{int(ts * 1000)}-0")
+    sig = (await client.get(f"/api/cameras/{cid}/equipment/signal", params={"seconds": 200})).json()["points"]
+    assert len(sig) == 600 and len(sig[0]) == 7
+
+    params = {"method": "v2", "v2": v2}
+    r = await client.post(f"/api/cameras/{cid}/equipment/preview", json={"params": params, "seconds": 200})
+    assert r.status_code == 200, r.text
+    p = r.json()
+    states = [iv[0] for iv in p["intervals"]]
+    assert states == ["running", "stopped", "running"], states
+    assert p["summary"]["mode"] == "pulse" and 20 <= p["summary"]["cycles"] <= 24  # 4 s sikl, 90 s ish
+
+    # o'rgatish: vazifa yoqilmagan — 422; yoqilgach yozuv, belgilar, yakun (namunalar kam — xato), bekor
+    assert (await client.post(f"/api/cameras/{cid}/equipment/v2/teach/start")).status_code == 422
+    await client.put(f"/api/cameras/{cid}/tasks/equipment", json={"enabled": True})
+    r = await client.post(f"/api/cameras/{cid}/equipment/v2/teach/start")
+    assert r.status_code == 201, r.text
+    sid = r.json()["id"]
+    assert await redis.get(keys.v2_teach_flag(cid)) == str(sid)
+    for kind in ("cycle_start", "cycle_next", "cycle_stop"):
+        r = await client.post(f"/api/cameras/{cid}/equipment/v2/teach/mark", json={"kind": kind})
+        assert r.status_code == 200
+    assert len(r.json()["cycles"]) == 2
+    rng = np.random.default_rng(0)
+    for i in range(20):
+        await redis.rpush(
+            keys.v2_teach_samples(cid, sid), json.dumps({"t": time.time() - 2 + i * 0.1, "f": rng.random(17).tolist()})
+        )
+    r = await client.post(f"/api/cameras/{cid}/equipment/v2/teach/finish")
+    assert r.status_code == 200 and r.json()["status"] == "recorded" and "10" in r.json()["error"]
+    assert await redis.get(keys.v2_teach_flag(cid)) is None
+    assert r.json()["samples"] == 20
+    assert (await client.post(f"/api/cameras/{cid}/equipment/v2/teach/apply", json={})).status_code == 409
+    r = await client.post(f"/api/cameras/{cid}/equipment/v2/teach/cancel")
+    assert r.json()["status"] == "cancelled"
+
+
+async def test_equipment_task_v2_live(client, redis, tmp_path):
+    """Jonli vazifa V2 usulida: 10 Hz kadrlar 5 Hz ga siyraklanadi, intervallar va hisob mos, teach yozuvi."""
+    import time as _t
+    from types import SimpleNamespace
+
+    import numpy as np
+    from redis import Redis
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from app.core import keys
+    from app.core.config import get_settings
+    from app.models.equipment import CycleEvent, EquipmentInterval
+    from vision.logic.worker import sync_db_url
+    from vision.motion.equipment import EquipmentTask
+
+    cid = await _cam(client, sub=False)
+
+    def frame(y: int) -> np.ndarray:
+        f = np.full((240, 320, 3), 80, dtype=np.uint8)
+        f[y : y + 20, 50:70] = 250
+        return f
+
+    cfg = SimpleNamespace(
+        method="v2",
+        roi_polygon=[[0.1, 0.1], [0.4, 0.1], [0.4, 0.5], [0.1, 0.5]],
+        v2={"cycle_seconds": 4, "idle_timeout_seconds": 20, "person_veto": False},
+        home_reference=None,
+        control_zone=None,
+        exclude_zones=[],
+        auto_reference=True,
+        reference_cycle_sec=None,
+        micro_stop_factor=1.5,
+    )
+    r = Redis.from_url(get_settings().redis_url, decode_responses=True)
+    eng = create_engine(sync_db_url())
+    logic = SimpleNamespace(camera_id=cid, r=r, engine=eng, images_root=tmp_path, analysis_kind="main")
+    task = EquipmentTask(logic, cfg)
+    r.set(keys.v2_teach_flag(cid), "7")
+    # 8 sikl × 4 s (2 s pastda, 2 s yuqorida), keyin 40 s tinch; 10 Hz
+    ys = ([80] * 20 + [30] * 20) * 8 + [30] * 400
+    t0 = _t.time() - len(ys) * 0.1
+    for i, y in enumerate(ys):
+        task.process(i, t0 + i * 0.1, frame(y))
+    live = task.live()
+    assert live["method"] == "v2" and live["state"] == "stopped", live
+    assert live["cycles"] == 8 and live["v2"]["count_mode"] == "pulse", live
+    assert task.overlay()["v2"]["reason"] is None
+    last = r.xrevrange(keys.motion_signal(cid), count=1)[0][1]
+    assert last["v"] == "2" and len(last["f"].split(",")) == 17
+    assert r.xlen(keys.motion_signal(cid)) == pytest.approx(len(ys) / 2, abs=3)  # 5 Hz
+    assert r.llen(keys.v2_teach_samples(cid, 7)) > 300
+    task.close()
+    with Session(eng) as s:
+        ivs = s.execute(select(EquipmentInterval).order_by(EquipmentInterval.start_ts)).scalars().all()
+        n_cycles = len(s.execute(select(CycleEvent)).scalars().all())
+    assert [iv.state for iv in ivs] == ["running", "stopped"] and n_cycles == 8
+    run_db = (ivs[0].end_ts - ivs[0].start_ts).total_seconds()
+    assert run_db == pytest.approx(live["run_seconds"], abs=0.2)
+    eng.dispose()

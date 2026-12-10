@@ -9,6 +9,7 @@ from app.models.cameras import Camera
 from app.models.tasks import TASK_TYPES, CameraTask, CountingConfig, EquipmentConfig
 from app.schemas.tasks import AnalysisStreamIn, CountingConfigIO, EquipmentConfigIO, TasksOut, TaskState, TaskToggle
 from app.services import bus
+from vision.motion.runtime_v2 import RuntimeConfigError, stored_config, validate_runtime_config
 
 router = APIRouter(prefix="/cameras/{camera_id}", tags=["tasks"])
 
@@ -32,6 +33,22 @@ def _counting_issues(c: CountingConfig | None, cam: Camera) -> list[str]:
 
 
 def _equipment_issues(e: EquipmentConfig | None, cam: Camera) -> list[str]:
+    if e is not None and e.method == "v2":
+        v2 = e.v2 or {}
+        mode = v2.get("signal_mode") or "motion"
+        out = []
+        if mode in ("motion", "both") and not e.roi_polygon:
+            out.append("Harakat zonasi (ROI) chizilmagan")
+        if mode in ("light", "both") and not v2.get("light_roi"):
+            out.append("Lampa zonasi chizilmagan")
+        if e.roi_polygon and e.stream != cam.analysis_stream:
+            out.append("Shakllar boshqa oqimga chizilgan — qayta chizing")
+        try:
+            validate_runtime_config(v2, e.roi_polygon)
+        except RuntimeConfigError as exc:
+            if not out:
+                out.append(str(exc))
+        return out
     if e is not None and e.method == "keypoint":
         out = []
         if not e.kp_point:
@@ -165,6 +182,24 @@ async def put_counting(
     return CountingConfigIO.model_validate(c, from_attributes=True)
 
 
+def _v2_values(data: EquipmentConfigIO, e: EquipmentConfig) -> dict | None:
+    """V2 sozlamalari: V2 tanlangan bo'lsa — to'liq tekshiruv (422), aks holda imkon qadar saqlanadi."""
+    raw = dict(data.v2) if data.v2 is not None else (dict(e.v2) if e.v2 else None)
+    if raw is None:
+        if data.method != "v2":
+            return None
+        raw = {}
+    if "cycle_models" not in raw and e.v2 and e.v2.get("cycle_models"):
+        raw["cycle_models"] = e.v2["cycle_models"]
+    roi = [list(p) for p in data.roi_polygon] if data.roi_polygon else None
+    try:
+        return stored_config(validate_runtime_config(raw, roi))
+    except RuntimeConfigError as exc:
+        if data.method == "v2":
+            raise HTTPException(422, str(exc)) from exc
+        return raw
+
+
 @router.get("/equipment", response_model=EquipmentConfigIO)
 async def get_equipment(camera_id: int, session: SessionDep) -> EquipmentConfigIO:
     cam = await _cam(session, camera_id)
@@ -185,6 +220,7 @@ async def put_equipment(
         session.add(e)
     old_method = e.method or "zone"
     vals = data.model_dump(exclude={"home_reference"})
+    vals["v2"] = _v2_values(data, e)
     vals["stream"] = cam.analysis_stream
     vals["signal_version"] = 2  # saqlangan chegaralar joriy (yorug'likka chidamli) shkalada
     for k, v in vals.items():

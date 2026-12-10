@@ -162,6 +162,10 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, r: Rect, meta: FrameM
     if (e.control_zone) drawPolygon(ctx, r, e.control_zone, pal.roi, 0.05, sc.line, [4, 4])
     for (const z of e.exclude_zones ?? []) drawPolygon(ctx, r, z, pal.neutral, 0.25, sc.line, [2, 3])
     if (e.keypoint) drawKeypoint(ctx, r, e.keypoint, col, sc)
+    if (e.v2) {
+      if (e.v2.reference_roi) drawPolygon(ctx, r, e.v2.reference_roi, pal.neutral, 0.04, sc.line, [4, 4])
+      if (e.v2.light_roi) drawPolygon(ctx, r, e.v2.light_roi, e.v2.lamp_on ? pal.success : pal.warning, e.v2.lamp_on ? 0.25 : 0.06, sc.line)
+    }
   }
 }
 

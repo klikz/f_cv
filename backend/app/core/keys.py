@@ -62,6 +62,16 @@ def motion_meta(camera_id: int) -> str:
     return f"{P}signal-meta:{camera_id}"
 
 
+def v2_teach_flag(camera_id: int) -> str:
+    """V2 sikl o'rgatish sessiyasi id si — bor bo'lsa camera-logic xususiyatlarni yozadi."""
+    return f"{P}v2teach:{camera_id}"
+
+
+def v2_teach_samples(camera_id: int, session_id: int) -> str:
+    """V2 o'rgatish namunalari (ro'yxat, JSON qatorlar: {t, f})."""
+    return f"{P}v2teach:samples:{camera_id}:{session_id}"
+
+
 INFERENCE_PAUSED = P + "inference:paused"  # train paytida o'rnatiladi
 INFERENCE_STATS = P + "inference:stats"
 INFERENCE_REQ = P + "inference:req"

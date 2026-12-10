@@ -79,8 +79,34 @@ export type EquipmentLive = {
   utilization_pct: number | null
   motion_pct: number | null
   micro_stops: number
-  method?: 'zone' | 'keypoint'
+  method?: 'zone' | 'keypoint' | 'v2'
   tracking?: 'ok' | 'lost' | null
+  /** V2 usuli jonli ko'rsatkichlari */
+  v2?: V2Live | null
+}
+
+export type V2Live = {
+  reason?: 'lighting' | 'occluded' | 'stale' | 'config' | null
+  error?: string | null
+  clock_state?: 'unknown' | 'running' | 'idle_pending' | 'stopped'
+  idle_remaining_sec?: number | null
+  idle_since?: number | null
+  motion_score?: number | null
+  reference_score?: number | null
+  light_score?: number | null
+  lamp_on?: boolean | null
+  active?: boolean
+  person_in_zone?: boolean
+  match_cost?: number | null
+  match_variant?: number | null
+  variants?: number
+  count_mode?: 'pulse' | 'template' | 'off'
+  signal_mode?: 'motion' | 'light' | 'both'
+  cycles_per_min?: number
+  avg_cycle_seconds?: number | null
+  teaching?: boolean
+  person_model?: boolean
+  person_error?: string | null
 }
 
 export type CameraLive = {
@@ -141,6 +167,14 @@ export type FrameMeta = {
       radius: number | null // kadr balandligi ulushida
       next: number | null
       lost: boolean
+    }
+    /** V2 usuli: lampa va nazorat zonalari */
+    v2?: {
+      light_roi: Point[] | null
+      reference_roi: Point[] | null
+      lamp_on: boolean | null
+      person_in_zone: boolean | null
+      reason: string | null
     }
   }
 }

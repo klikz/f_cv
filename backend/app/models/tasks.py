@@ -64,9 +64,13 @@ class EquipmentConfig(TimestampMixin, Base):
     micro_stop_factor: Mapped[float] = mapped_column(Float, default=1.5)
     max_pause_sec: Mapped[float | None] = mapped_column(Float, nullable=True)  # None — avto (etalon sikldan)
     signal_version: Mapped[int] = mapped_column(Integer, default=2, server_default="2")  # tayanch farqi shkalasi
-    # usul: zone — "Zona harakati" (ROI harakat foizi) | keypoint — "Nuqta kuzatuvi"
+    # usul: zone — "Zona harakati" (ROI harakat foizi) | keypoint — "Nuqta kuzatuvi" | v2 — cv_grok runtime mantig'i
     method: Mapped[str] = mapped_column(String(8), default="zone", server_default="zone")
     kp_point: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)  # kuzatiladigan nuqta (0–1)
     kp_patch: Mapped[float] = mapped_column(Float, default=0.05, server_default="0.05")  # shablon: kadr enining ulushi
     kp_waypoints: Mapped[list[Any] | None] = mapped_column(JSONB, nullable=True)  # etalon pozitsiyalar A, B, …
     kp_tolerance_pct: Mapped[float] = mapped_column(Float, default=15.0, server_default="15")  # bardosh, yo'l %
+    # V2 sozlamalari (`vision.motion.runtime_v2.validate_runtime_config` natijasi, harakat zonasisiz —
+    # u `roi_polygon` da): signal_mode, light_roi, reference_roi, light_color, cycle_seconds, motion_threshold,
+    # light_threshold, resume_cycles, pulses_per_cycle, idle_timeout_seconds, person_veto, count_mode, cycle_models
+    v2: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)

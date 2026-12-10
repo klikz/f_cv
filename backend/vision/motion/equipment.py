@@ -1,9 +1,11 @@
 """Uskuna ish vaqti vazifasi (camera-logic ichida): harakat signali, holat, sikllar. Snapshot saqlanmaydi.
 
-Ikki usul (`EquipmentConfig.method`):
+Uch usul (`EquipmentConfig.method`):
 - `zone` — "Zona harakati": ROI ichidagi harakat foizi + tayanch kadrdan farq / cho'qqilar bo'yicha sikl;
 - `keypoint` — "Nuqta kuzatuvi": tanlangan nuqta kuzatiladi, etalon pozitsiyalardan ketma-ket o'tsa — sikl,
-  holat faqat sikllardan.
+  holat faqat sikllardan;
+- `v2` — "V2": cv_grok runtime mantig'i (`runtime_v2`): harakat impulslari / o'rgatilgan sikl shabloni, lampa,
+  nazorat zonasi, odam vetosi, idle_timeout bilan orqaga sanaladigan to'xtash. 5 kadr/s.
 
 - Xom signal faqat Redis'da (oxirgi ~3 soat, `fcv:signal:<kamera>` stream) — UI grafigi va sozlash uchun;
 - PostgreSQL ga: holat intervallari (smena chegarasida bo'linadi), sikl hodisalari, daqiqalik yig'indi.
@@ -28,6 +30,8 @@ from app.models.tasks import EquipmentConfig
 from app.services.images import abs_path, roi_crop_box
 from vision.logic.counting import SyncShifts
 from vision.motion.keypoint import PointTracker, pdist
+from vision.motion.person import PersonProbe
+from vision.motion.runtime_v2 import SAMPLE_FPS, V2Engine
 from vision.motion.signal import (
     Cycle,
     CycleEngine,
@@ -44,6 +48,8 @@ log = logging.getLogger(__name__)
 
 SIGNAL_MAXLEN = 3 * 3600 * 10  # ~3 soat, 10 Hz
 TRAIL_SEC = 3.0  # overlay: nuqta izi
+V2_TEACH_CHECK_SEC = 1.0
+V2_TEACH_MAX_SAMPLES = 4500
 
 
 def dt(ts: float) -> datetime:
@@ -60,7 +66,7 @@ class EquipmentTask:
         self.engine = logic.engine
         self.shifts = SyncShifts(self.engine)
         self.meter = MotionMeter()
-        self.core: CycleEngine | KeypointEngine = CycleEngine()
+        self.core: CycleEngine | KeypointEngine | V2Engine = CycleEngine()
         self.cfg = cfg
         self.smooth = 0.0
         self.home_diff = 0.0
@@ -89,6 +95,12 @@ class EquipmentTask:
         self.track_ok = False
         self.trail: list[tuple[float, float, float]] = []
         self.aspect: float | None = None
+        # V2
+        self.v2_last = 0.0
+        self.person: PersonProbe | None = None
+        self.teach_sid: int | None = None
+        self.teach_checked = 0.0
+        self.teach_count = 0
         self.reload(cfg)
         self._recover()
 
@@ -97,13 +109,22 @@ class EquipmentTask:
     def keypoint(self) -> bool:
         return getattr(self.cfg, "method", "zone") == "keypoint"
 
+    @property
+    def v2(self) -> bool:
+        return getattr(self.cfg, "method", "zone") == "v2"
+
     def reload(self, cfg: EquipmentConfig) -> None:
         self.cfg = cfg
         params = EngineParams.of(cfg)
-        want = KeypointEngine if self.keypoint else CycleEngine
+        want = KeypointEngine if self.keypoint else V2Engine if self.v2 else CycleEngine
         if not isinstance(self.core, want):
             # usul almashdi: yangi dvigatel (etalon sikl tarixi saqlanadi), holat noldan
-            core = KeypointEngine(params, self.aspect or 16 / 9) if self.keypoint else CycleEngine(params)
+            if self.keypoint:
+                core = KeypointEngine(params, self.aspect or 16 / 9)
+            elif self.v2:
+                core = V2Engine(params)
+            else:
+                core = CycleEngine(params)
             for d in self.cycle_durs[:10]:
                 core.ref.add(d)
             self.core = core
@@ -250,7 +271,9 @@ class EquipmentTask:
             self.home_img = cv2.resize(self.home_full[by1:by2, bx1:bx2], (sh[1], sh[0]), interpolation=cv2.INTER_AREA)
 
     def process(self, seq: int, ts: float, frame: np.ndarray) -> None:
-        if self.keypoint:
+        if self.v2:
+            self._process_v2(seq, ts, frame)
+        elif self.keypoint:
             self._process_keypoint(ts, frame)
         else:
             self._process_zone(ts, frame)
@@ -363,6 +386,69 @@ class EquipmentTask:
             fields["x"], fields["y"] = f"{pos[0]:.5f}", f"{pos[1]:.5f}"
         self.r.xadd(keys.motion_signal(self.cam_id), fields, maxlen=SIGNAL_MAXLEN, approximate=True)
 
+    # ---------- V2 ----------
+    def _process_v2(self, seq: int, ts: float, frame: np.ndarray) -> None:
+        core = self.core
+        assert isinstance(core, V2Engine)
+        if ts - self.v2_last < 1.0 / SAMPLE_FPS - 0.02:
+            return  # cv_grok kabi 5 kadr/s
+        self.v2_last = ts
+        h, w = frame.shape[:2]
+        people = None
+        if core.config.get("person_veto"):
+            if self.person is None:
+                self.person = PersonProbe(self.r, self.cam_id)
+            self.person.ctx = (seq, self.logic.analysis_kind, w, h)
+            # kech kelgan javob ham darhol hisobga olinadi
+            if self.person.poll() and core.motion_zone is not None and self.person.covers(core.motion_zone):
+                core.person_until = max(core.person_until, ts + core.person_interval * 1.5)
+            people = self.person if self.person.available else None
+        prev_state = core.sm.state
+        events = core.step(ts, frame, people)
+        f = core.features
+        self.smooth = float(f[0]) * 100.0 if f is not None else 0.0
+        self._apply(ts, prev_state, events)
+        mz = core.motion
+        if mz is not None and mz.last_changed is not None:
+            self.contours = motion_contours(
+                mz.last_changed.astype(np.uint8) * 255, mz.zone.box, mz.zone.scale, (w, h)
+            )
+        else:
+            self.contours = []
+        fields = {
+            "t": f"{ts:.2f}",
+            "m": f"{self.smooth:.2f}",
+            "s": core.sm.state[0],
+            "v": "2",
+            "p": "1" if core.live.get("person_in_zone") else "0",
+        }
+        if f is not None:
+            fields["f"] = ",".join(f"{x:.4f}" for x in f)
+        if core.light is not None:
+            fields["l"] = f"{core.light:.4f}"
+        if core.reference_value is not None:
+            fields["r"] = f"{core.reference_value:.4f}"
+        self.r.xadd(keys.motion_signal(self.cam_id), fields, maxlen=SIGNAL_MAXLEN, approximate=True)
+        self._teach_record(ts, f)
+
+    def _teach_record(self, ts: float, f: np.ndarray | None) -> None:
+        """O'rgatish sessiyasi ochiq bo'lsa — xususiyatlar Redis ro'yxatiga (API `finish` da o'qiydi)."""
+        if ts - self.teach_checked >= V2_TEACH_CHECK_SEC:
+            self.teach_checked = ts
+            raw = self.r.get(keys.v2_teach_flag(self.cam_id))
+            sid = int(raw) if raw else None
+            if sid != self.teach_sid:
+                self.teach_sid = sid
+                self.teach_count = self.r.llen(keys.v2_teach_samples(self.cam_id, sid)) if sid else 0
+        if self.teach_sid is None or f is None or self.teach_count >= V2_TEACH_MAX_SAMPLES:
+            return
+        key = keys.v2_teach_samples(self.cam_id, self.teach_sid)
+        with self.r.pipeline(transaction=False) as p:
+            p.rpush(key, json.dumps({"t": round(ts, 3), "f": [round(float(x), 5) for x in f]}))
+            p.expire(key, 3 * 3600)
+            p.execute()
+        self.teach_count += 1
+
     def _save_candidate(self, frame: np.ndarray) -> None:
         from app.core.files import atomic_write_bytes
         from app.services.images import task_dir
@@ -431,10 +517,30 @@ class EquipmentTask:
     def on_stream_lost(self) -> None:
         now = time.time()
         if self.core.stream_lost(now):
-            self._open_interval("unknown", now)
+            since = now
+            if isinstance(self.core, V2Engine) and self.core.lost_since:
+                since = self.core.lost_since  # hisob oxirgi kadrda to'xtagan
+            self._open_interval("unknown", since)
             self.meter.reset()
 
     def overlay(self) -> dict[str, Any]:
+        if isinstance(self.core, V2Engine):
+            v2 = self.cfg.v2 or {}
+            return {
+                "roi": self.cfg.roi_polygon,
+                "control_zone": None,
+                "exclude_zones": [],
+                "state": self.core.sm.state,
+                "motion": self.contours,
+                "motion_pct": round(self.smooth, 2),
+                "v2": {
+                    "light_roi": v2.get("light_roi"),
+                    "reference_roi": v2.get("reference_roi"),
+                    "lamp_on": self.core.live.get("lamp_on"),
+                    "person_in_zone": self.core.live.get("person_in_zone"),
+                    "reason": self.core.live.get("reason"),
+                },
+            }
         if isinstance(self.core, KeypointEngine):
             det = self.core.det
             return {
@@ -481,9 +587,22 @@ class EquipmentTask:
             "home_diff": round(self.home_diff, 2),
             "micro_stops": self.micro,
             "has_home": self.home_img is not None or (self.keypoint and self.home_full is not None),
-            "method": "keypoint" if self.keypoint else "zone",
+            "method": "keypoint" if self.keypoint else "v2" if self.v2 else "zone",
             "tracking": ("ok" if self.track_ok else "lost") if self.keypoint else None,
+            "v2": self._v2_live() if isinstance(self.core, V2Engine) else None,
         }
+
+    def _v2_live(self) -> dict[str, Any]:
+        core = self.core
+        assert isinstance(core, V2Engine)
+        out = dict(core.live)
+        out["error"] = core.error
+        out["teaching"] = self.teach_sid is not None
+        if core.config.get("person_veto"):
+            probe = self.person
+            out["person_model"] = bool(probe and probe.available)
+            out["person_error"] = probe.error if probe else None
+        return out
 
     def close(self) -> None:
         if self.interval_id:
