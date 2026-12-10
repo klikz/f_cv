@@ -57,7 +57,7 @@ const METHOD_TERM = { zone: 'methodZone', keypoint: 'methodKeypoint', v2: 'metho
 const METHODS: { value: EquipmentMethod; term: (typeof METHOD_TERM)[EquipmentMethod]; desc: string }[] = [
   { value: 'zone', term: 'methodZone', desc: "ROI ichidagi harakat foizi bo'yicha holat va sikl" },
   { value: 'keypoint', term: 'methodKeypoint', desc: "Bitta nuqtaning etalon pozitsiyalar bo'yicha harakati" },
-  { value: 'v2', term: 'methodV2', desc: "Harakat impulslari / o'rgatilgan sikl shakli, lampa, to'xtash taymeri (cv_grok mantig'i)" },
+  { value: 'v2', term: 'methodV2', desc: 'Harakat impulsi' },
 ]
 const methodName = (m: EquipmentMethod) => glossary[METHOD_TERM[m]].term
 
